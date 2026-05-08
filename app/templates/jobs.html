@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>任务中心 | LAN Math Solver</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <main class="workspace">
+    <aside class="sidebar">
+      <div class="brand">LAN Math Solver</div>
+      <nav class="nav">
+        <button id="nav-new-task" class="nav-item nav-item-active" type="button">新任务</button>
+        <button id="nav-task-history" class="nav-item" type="button">历史任务</button>
+      </nav>
+      <div class="sidebar-head">
+        <h2>我的任务</h2>
+        <button id="refresh-button" class="btn btn-ghost" type="button">刷新</button>
+      </div>
+      <div id="job-list" class="job-list">
+        {% for job in jobs %}
+        <article class="job-card" data-job-id="{{ job.id }}">
+          <div class="job-topline">
+            <strong>{{ job.id[:8] }}</strong>
+            <span class="status status-{{ job.status }}">{{ job.status }}</span>
+          </div>
+          <p class="mono">{{ job.created_at }}</p>
+        </article>
+        {% else %}
+        <p class="subtle">暂无任务。</p>
+        {% endfor %}
+      </div>
+      <form method="post" action="/logout" class="logout">
+        <button class="btn btn-ghost btn-block" type="submit">退出</button>
+      </form>
+    </aside>
+
+    <section class="main-pane">
+      <div id="new-task-view" class="view view-active">
+        <header class="pane-head">
+          <h1>发起新任务</h1>
+        </header>
+        <div class="panel">
+          <p class="subtle">支持 png/jpg/jpeg/webp，单次最多 5 张。</p>
+          <form id="upload-form" class="stack-form">
+            <label class="file-input">
+              <span>选择截图</span>
+              <input type="file" name="files" accept=".png,.jpg,.jpeg,.webp" multiple required>
+            </label>
+            <button class="btn" type="submit">提交</button>
+          </form>
+          <div id="upload-status" class="subtle"></div>
+        </div>
+      </div>
+
+      <div id="task-history-view" class="view">
+        <header class="pane-head">
+          <h1>任务结果</h1>
+          <span class="subtle">仅展示进度与 PDF</span>
+        </header>
+        <div id="job-detail" class="panel detail-empty">请选择左侧任务。</div>
+      </div>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

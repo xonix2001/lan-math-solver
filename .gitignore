@@ -1,0 +1,27 @@
+# Python cache / build
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local runtime artifacts
+data/
+.playwright-mcp/
+.tmp_probe/
+.tmp_pytest/
+tmp/
+tmp-codex-jsonl.txt
+tmp-codex-last-message.json
+*.log
+*.db
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
