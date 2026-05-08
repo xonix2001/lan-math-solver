@@ -59,6 +59,30 @@ Or double-click `launch_gui.bat`.
 
 The GUI can start and stop the site, open it in a browser, adjust Codex model/reasoning settings, and show lightweight backend monitoring.
 
+## Private Remote Access with Tailscale
+
+Use Tailscale Serve when you want to reach the site from your own authorized devices without exposing it to the public internet.
+
+1. Install Tailscale on the Windows host and on each device that should access the site.
+2. Sign in to the same tailnet on every device.
+3. Start the website from the GUI or with Uvicorn on port `8080`.
+4. In the GUI, use the **Tailscale 私有远程访问** panel to start, stop, open, or refresh Tailscale Serve.
+
+The GUI starts private Serve with the equivalent command:
+
+```powershell
+tailscale serve --bg --https=443 http://127.0.0.1:8080
+```
+
+Manual checks:
+
+```powershell
+tailscale status
+tailscale serve status
+```
+
+Keep Tailscale Funnel disabled for this project unless you explicitly want a public internet URL. Before regular remote use, change the seeded account passwords.
+
 ## Seeded Accounts
 
 | Username | Password |

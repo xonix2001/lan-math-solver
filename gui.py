@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import ttk
 
 import httpx
 
 from app.control import ControllerSnapshot, WebsiteController
-from app.tailscale import TailscaleServeController
+from app.tailscale import TailscaleServeController, TailscaleServeStatus
 
 
 SERVER_BIND_HOST = "0.0.0.0"
@@ -106,6 +107,18 @@ def format_snapshot_message(snapshot: ControllerSnapshot) -> str:
     return "网站当前未运行。"
 
 
+def format_tailscale_message(status: TailscaleServeStatus) -> str:
+    if status.state == "serving":
+        return f"Tailscale Serve is active: {status.url or 'URL pending'}"
+    if status.state == "missing":
+        return "Tailscale is not installed. Install and sign in to Tailscale first."
+    if status.state == "logged_out":
+        return "Tailscale is installed but not logged in. Sign in, then start remote access."
+    if status.state == "stopped":
+        return "Tailscale is logged in, but private remote access is not active."
+    return status.message
+
+
 def local_access_url() -> str:
     return f"http://{LOCAL_ACCESS_HOST}:{SERVER_PORT}"
 
@@ -123,6 +136,7 @@ class ControlPanel:
 
         project_root = Path(__file__).resolve().parent
         self.controller = build_controller(project_root)
+        self.tailscale_controller = build_tailscale_controller(project_root)
         self.admin_client = AdminApiClient(local_access_url())
 
         self.status_var = tk.StringVar(value="状态：加载中")
@@ -130,6 +144,9 @@ class ControlPanel:
         self.url_var = tk.StringVar(value=f"本机管理地址：{local_access_url()}")
         self.lan_var = tk.StringVar(value=f"局域网监听地址：{self.controller.url}")
         self.message_var = tk.StringVar(value="请先启动网站，再登录管理员账号查看监控。")
+        self.tailscale_state_var = tk.StringVar(value="Tailscale: loading")
+        self.tailscale_url_var = tk.StringVar(value="Remote URL: -")
+        self.tailscale_message_var = tk.StringVar(value="Start the website, then enable Tailscale Serve for private remote access.")
         self.admin_state_var = tk.StringVar(value="管理员状态：未登录")
 
         self.admin_username_var = tk.StringVar(value="admin")
@@ -217,6 +234,9 @@ class ControlPanel:
         self._build_status_card(top_grid).grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         self._build_admin_card(top_grid).grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
+        tailscale_card = self._build_tailscale_card(shell)
+        tailscale_card.pack(fill="x", pady=(14, 0))
+
         mid_grid = ttk.Frame(shell, style="Main.TFrame", padding=(0, 14, 0, 0))
         mid_grid.pack(fill="x")
         mid_grid.columnconfigure(0, weight=1)
@@ -254,6 +274,34 @@ class ControlPanel:
         ttk.Button(buttons, text="停止网站", style="Secondary.TButton", command=self.stop_server).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="打开网站", style="Secondary.TButton", command=self.open_site).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="刷新状态", style="Secondary.TButton", command=self.refresh).pack(side="left")
+        return card
+
+    def _build_tailscale_card(self, parent: ttk.Frame) -> ttk.Frame:
+        card = self._card(parent, "Tailscale 私有远程访问")
+        ttk.Label(card, textvariable=self.tailscale_state_var, style="Body.TLabel").pack(anchor="w")
+        ttk.Label(card, textvariable=self.tailscale_url_var, style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+        ttk.Label(
+            card,
+            textvariable=self.tailscale_message_var,
+            style="Muted.TLabel",
+            wraplength=980,
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+
+        buttons = ttk.Frame(card, style="Card.TFrame", padding=(0, 14, 0, 0))
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="启动 Tailscale Serve", style="Primary.TButton", command=self.start_tailscale).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(buttons, text="停止 Tailscale Serve", style="Secondary.TButton", command=self.stop_tailscale).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(buttons, text="打开远程地址", style="Secondary.TButton", command=self.open_tailscale_url).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(buttons, text="刷新 Tailscale", style="Secondary.TButton", command=self.refresh_tailscale).pack(
+            side="left"
+        )
         return card
 
     def _build_admin_card(self, parent: ttk.Frame) -> ttk.Frame:
@@ -434,6 +482,22 @@ class ControlPanel:
         self.url_var.set(f"本机管理地址：{local_access_url()}")
         self.lan_var.set(f"局域网监听地址：{self.controller.url}")
         self.message_var.set(format_snapshot_message(snapshot))
+        self.refresh_tailscale(silent=True)
+
+    def refresh_tailscale(self, silent: bool = False) -> None:
+        status = self.tailscale_controller.status()
+        state_map = {
+            "serving": "serving",
+            "stopped": "stopped",
+            "missing": "not installed",
+            "logged_out": "not logged in",
+            "error": "error",
+        }
+        self.tailscale_state_var.set(f"Tailscale: {state_map.get(status.state, status.state)}")
+        self.tailscale_url_var.set(f"Remote URL: {status.url or '-'}")
+        self.tailscale_message_var.set(format_tailscale_message(status))
+        if not silent and status.state in {"missing", "logged_out", "error"}:
+            self.message_var.set(format_tailscale_message(status))
 
     def start_server(self) -> None:
         snapshot = self.controller.start()
@@ -448,6 +512,29 @@ class ControlPanel:
         self.controller.stop()
         self.refresh()
         self.message_var.set("网站已停止。")
+
+    def start_tailscale(self) -> None:
+        site_snapshot = self.controller.snapshot()
+        if site_snapshot.state != "running":
+            self.message_var.set("请先启动网站，再启动 Tailscale Serve。")
+            return
+        status = self.tailscale_controller.start(local_port=SERVER_PORT)
+        self.refresh_tailscale(silent=True)
+        self.message_var.set(format_tailscale_message(status))
+
+    def stop_tailscale(self) -> None:
+        status = self.tailscale_controller.stop()
+        self.refresh_tailscale(silent=True)
+        self.message_var.set(format_tailscale_message(status))
+
+    def open_tailscale_url(self) -> None:
+        status = self.tailscale_controller.status()
+        self.refresh_tailscale(silent=True)
+        if status.url:
+            webbrowser.open(status.url)
+            self.message_var.set("已在浏览器中打开 Tailscale 私有地址。")
+            return
+        self.message_var.set(format_tailscale_message(status))
 
     def open_site(self) -> None:
         snapshot = self.controller.open_browser()

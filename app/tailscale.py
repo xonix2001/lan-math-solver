@@ -46,6 +46,8 @@ class TailscaleServeController:
             return TailscaleServeStatus("serving", url, "Tailscale Serve is active.")
         if serve_result.returncode == 0:
             return TailscaleServeStatus("stopped", None, "Tailscale is logged in, but Serve is not configured.")
+        if self._is_empty_serve_config(output):
+            return TailscaleServeStatus("stopped", None, "Tailscale is logged in, but Serve is not configured.")
         return TailscaleServeStatus("error", self._cached_url(), output or "Could not read Tailscale Serve status.")
 
     def start(self, local_port: int = 8080) -> TailscaleServeStatus:
@@ -60,6 +62,9 @@ class TailscaleServeController:
             return result
         output = self._output_text(result)
         url = self._extract_url(output) or self._cached_url()
+        if result.returncode == 0 and not url:
+            status = self.status()
+            url = status.url
         if result.returncode == 0:
             if url:
                 self._cache_url(url)
@@ -99,6 +104,10 @@ class TailscaleServeController:
     def _extract_url(self, value: str) -> str | None:
         match = URL_PATTERN.search(value)
         return match.group(0).rstrip(".,") if match else None
+
+    def _is_empty_serve_config(self, value: str) -> bool:
+        normalized = value.lower()
+        return "no serve config" in normalized or "not configured" in normalized or "no serve" in normalized
 
     def _cache_url(self, url: str) -> None:
         self.url_file.parent.mkdir(parents=True, exist_ok=True)

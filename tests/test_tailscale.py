@@ -58,6 +58,43 @@ def test_start_runs_private_serve_command_and_records_url(tmp_path: Path):
     assert (tmp_path / "tailscale-serve.url").read_text(encoding="utf-8") == "https://host.tailnet.ts.net/"
 
 
+def test_start_fetches_url_from_status_when_start_output_has_no_url(tmp_path: Path):
+    commands: list[list[str]] = []
+
+    def runner(command, **kwargs):
+        commands.append(command)
+        if command[:2] == ["tailscale", "status"]:
+            return Completed(stdout="100.64.0.1 host user@example\n")
+        if command == ["tailscale", "serve", "--bg", "--https=443", "http://127.0.0.1:8080"]:
+            return Completed(stdout="Serve started.\n")
+        if command == ["tailscale", "serve", "status"]:
+            return Completed(stdout="https://host.tailnet.ts.net/ => http://127.0.0.1:8080\n")
+        raise AssertionError(command)
+
+    controller = TailscaleServeController(data_dir=tmp_path, runner=runner)
+
+    status = controller.start(local_port=8080)
+
+    assert commands[-1] == ["tailscale", "serve", "status"]
+    assert status.state == "serving"
+    assert status.url == "https://host.tailnet.ts.net/"
+
+
+def test_status_treats_empty_serve_config_as_stopped(tmp_path: Path):
+    def runner(command, **kwargs):
+        if command[:2] == ["tailscale", "status"]:
+            return Completed(stdout="100.64.0.1 host user@example\n")
+        if command == ["tailscale", "serve", "status"]:
+            return Completed(returncode=1, stderr="No serve config")
+        raise AssertionError(command)
+
+    controller = TailscaleServeController(data_dir=tmp_path, runner=runner)
+
+    status = controller.status()
+
+    assert status.state == "stopped"
+
+
 def test_stop_resets_private_serve_configuration(tmp_path: Path):
     commands: list[list[str]] = []
 
