@@ -1,0 +1,18 @@
+[Unit]
+Description=LAN Math Solver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lan-math-solver
+Group=lan-math-solver
+WorkingDirectory=/srv/lan-math-solver
+EnvironmentFile=/etc/lan-math-solver.env
+Environment=HOME=/home/lan-math-solver
+ExecStart=/srv/lan-math-solver/.venv/bin/python -m uvicorn app.main:app --host ${HOST} --port ${PORT}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

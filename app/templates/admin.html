@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>管理后台 | LAN Math Solver</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <main class="admin-shell">
+    <header class="admin-head">
+      <div>
+        <h1>管理后台</h1>
+        <p class="subtle">队列、模型、在线会话和账号管理</p>
+      </div>
+      <div class="admin-actions">
+        <a class="btn btn-ghost" href="/jobs">返回任务</a>
+        <form method="post" action="/logout">
+          <button class="btn btn-ghost" type="submit">退出</button>
+        </form>
+      </div>
+    </header>
+
+    <section class="admin-grid">
+      <article class="panel">
+        <div class="section-head">
+          <h2>服务状态</h2>
+          <button id="admin-refresh" class="btn btn-ghost" type="button">刷新</button>
+        </div>
+        <div id="admin-status" class="metric-grid"></div>
+      </article>
+
+      <article class="panel">
+        <h2>模型设置</h2>
+        <form id="model-form" class="stack-form">
+          <label>
+            <span>模型</span>
+            <input id="codex-model" type="text" name="codex_model" required>
+          </label>
+          <label>
+            <span>Reasoning effort</span>
+            <input id="codex-reasoning" type="text" name="codex_reasoning_effort" required>
+          </label>
+          <button class="btn" type="submit">保存</button>
+          <p id="model-status" class="subtle"></p>
+        </form>
+      </article>
+    </section>
+
+    <section class="admin-grid">
+      <article class="panel">
+        <div class="section-head">
+          <h2>账号</h2>
+        </div>
+        <form id="user-form" class="inline-form">
+          <input name="username" type="text" placeholder="用户名" required>
+          <input name="password" type="password" placeholder="初始密码" required>
+          <label class="checkline">
+            <input name="is_admin" type="checkbox">
+            <span>管理员</span>
+          </label>
+          <button class="btn" type="submit">创建</button>
+        </form>
+        <p id="user-status" class="subtle"></p>
+        <div id="user-list" class="table-list"></div>
+      </article>
+
+      <article class="panel">
+        <h2>在线会话</h2>
+        <div id="session-list" class="table-list"></div>
+      </article>
+    </section>
+
+    <section class="admin-grid">
+      <article class="panel">
+        <div class="section-head">
+          <h2>队列</h2>
+          <button id="cleanup-failed" class="btn btn-ghost" type="button">清理失败任务</button>
+        </div>
+        <div id="queue-list" class="table-list"></div>
+      </article>
+
+      <article class="panel">
+        <h2>账号任务统计</h2>
+        <div id="account-summary" class="table-list"></div>
+      </article>
+    </section>
+  </main>
+  <script src="/static/admin.js"></script>
+</body>
+</html>
