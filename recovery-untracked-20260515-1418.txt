@@ -1,0 +1,12 @@
+app/latex.py
+app/pdf.py
+app/static/admin.js
+app/static/favicon.svg
+app/templates/admin.html
+app/templates/register.html
+deploy/lan-math-solver.env.example
+deploy/lan-math-solver.service
+docs/linux-deploy.md
+recovery-20260515-1418.patch
+recovery-untracked-20260515-1418.txt
+tests/test_linux_config.py

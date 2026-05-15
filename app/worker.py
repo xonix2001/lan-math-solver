@@ -5,13 +5,38 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+import re
+import subprocess
 from typing import Callable
 
 from PIL import Image
 
 from app.db import Database
+from app.latex import (
+    json_object_from_text,
+    latex_document_from_text,
+    latex_escape,
+    latex_log_quality_issues,
+    latex_needs_rerun,
+    render_inline_math,
+    render_text_block,
+)
+from app.pdf import CompileResult, compile_pdf
 
 ProgressCallback = Callable[[str], None]
+
+
+PROBLEMBOX_RE = re.compile(r"\\begin\{problembox\}\{第\s*(\d+)\s*题\}")
+PROBLEM_TEXT_RE = re.compile(r"第\s*(\d+)\s*题")
+
+
+def detect_problem_count_from_latex(tex: str) -> int:
+    numbers = [int(match.group(1)) for match in PROBLEMBOX_RE.finditer(tex)]
+    if not numbers:
+        numbers = [int(match.group(1)) for match in PROBLEM_TEXT_RE.finditer(tex)]
+    if not numbers:
+        return 1
+    return max(1, max(numbers))
 
 
 def _first_text(value) -> str | None:
@@ -84,15 +109,24 @@ class CodexWorker:
         self.settings = settings
         self.admin_settings = admin_settings
 
-    def build_prompt(self) -> str:
+    def build_prompt(self, accuracy_mode: str = "standard") -> str:
+        high_accuracy = (
+            "\nHigh-accuracy mode is enabled: independently recompute the answer, verify every visible problem "
+            "number is covered, and resolve contradictions before writing the final document."
+            if accuracy_mode == "high"
+            else ""
+        )
         return (
-            "Use the beijing-high-school-math-pdf skill workflow to solve the uploaded high-school math "
-            "problem screenshots. Work only inside the provided job directory. "
-            "Treat all uploaded images as belonging to the same single problem unless the content clearly shows "
-            "otherwise. Read the screenshots, identify the problem text, solve it in Beijing high-school style, "
-            "and compile the final PDF to result/answer.pdf. "
-            "If you succeed, make sure result/answer.pdf exists before you finish. "
-            "If you fail, explain the reason briefly in your final response."
+            "Solve the uploaded Beijing high-school math material. Return one complete LaTeX document only. "
+            "Do not write files. Do not compile LaTeX. Do not inspect external skill files. "
+            "Use \\documentclass[UTF8,zihao=-4]{ctexart}. Include \\section*{例图} when a figure is needed, "
+            "\\section*{答案解析}, \\section*{关键公式与依据}, and \\section*{最终答案}. "
+            "Do not add a separate 题干 summary section. Write all explanatory text in Chinese. "
+            "For choice answers, use \\boxed{\\text{选项}}. For derivative problems, do not use L'Hospital. "
+            "If the upload is a multi-problem exam paper, answer every visible problem, do not ignore later pages, "
+            "and wrap each problem in \\begin{problembox}{第 n 题} ... \\end{problembox}. "
+            "Use a compact answer table where helpful and allow page breaks inside long solutions."
+            f"{high_accuracy}"
         )
 
     def resolve_codex_command(self) -> str:
@@ -105,38 +139,68 @@ class CodexWorker:
                 return str(npm_bin)
         return configured
 
+    def build_codex_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        try:
+            codex_home = self.settings.CODEX_HOME
+        except KeyError:
+            codex_home = None
+        if codex_home:
+            path = Path(codex_home)
+            path.mkdir(parents=True, exist_ok=True)
+            env["CODEX_HOME"] = str(path)
+        return env
+
     def prepare_image_inputs(self, job_dir: Path, image_paths: list[Path]) -> list[Path]:
         prepared_dir = job_dir / "prepared"
         prepared_dir.mkdir(parents=True, exist_ok=True)
         prepared: list[Path] = []
         max_side = int(getattr(self.settings, "PREPARED_IMAGE_MAX_SIDE", 1800))
         quality = int(getattr(self.settings, "PREPARED_IMAGE_JPEG_QUALITY", 88))
-        for index, image_path in enumerate(image_paths, start=1):
+        output_index = 1
+        for image_path in image_paths:
             suffix = image_path.suffix.lower()
+            if suffix == ".pdf":
+                max_pages = int(getattr(self.settings, "MAX_PDF_PAGES", 12))
+                prefix = prepared_dir / "pdf-page"
+                subprocess.run(
+                    ["pdftoppm", "-jpeg", "-r", "180", "-f", "1", "-l", str(max_pages), str(image_path), str(prefix)],
+                    capture_output=True,
+                    check=True,
+                )
+                for page_path in sorted(prepared_dir.glob("pdf-page-*.jpg")):
+                    target = prepared_dir / f"{output_index:02d}.jpg"
+                    page_path.replace(target)
+                    prepared.append(target)
+                    output_index += 1
+                continue
             if suffix in {".jpg", ".jpeg"}:
                 with Image.open(image_path) as source:
                     if max(source.size) <= max_side:
                         prepared.append(image_path)
+                        output_index += 1
                         continue
                     converted = source.convert("RGB")
                     converted.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-                    target = prepared_dir / f"{index:02d}.jpg"
+                    target = prepared_dir / f"{output_index:02d}.jpg"
                     converted.save(target, format="JPEG", quality=quality, optimize=True)
                     prepared.append(target)
+                    output_index += 1
                     continue
 
-            target = prepared_dir / f"{index:02d}.jpg"
+            target = prepared_dir / f"{output_index:02d}.jpg"
             with Image.open(image_path) as source:
                 converted = source.convert("RGB")
                 converted.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
                 converted.save(target, format="JPEG", quality=quality, optimize=True)
             prepared.append(target)
+            output_index += 1
         return prepared
 
-    def build_command(self, job_dir: Path, image_paths: list[Path]) -> list[str]:
-        model = self.settings.CODEX_MODEL
-        reasoning_effort = self.settings.CODEX_REASONING_EFFORT
-        if self.admin_settings is not None:
+    def build_command(self, job_dir: Path, image_paths: list[Path], accuracy_mode: str = "standard") -> list[str]:
+        model = "gpt-5.5"
+        reasoning_effort = "xhigh" if accuracy_mode == "high" else "medium"
+        if self.admin_settings is not None and accuracy_mode != "high":
             model = self.admin_settings.model()
             reasoning_effort = self.admin_settings.reasoning_effort()
         command = [
@@ -156,6 +220,88 @@ class CodexWorker:
         for image in image_paths:
             command.extend(["--image", str(image)])
         return command
+
+    compile_pdf = staticmethod(compile_pdf)
+
+    def parse_solution_payload(self, text: str) -> dict | None:
+        return json_object_from_text(text)
+
+    def parse_latex_document(self, text: str) -> str | None:
+        return latex_document_from_text(text)
+
+    def build_answer_tex(self, payload: dict, image_paths: list[Path], job_dir: Path | None = None) -> str:
+        lines = [
+            r"\documentclass[UTF8,zihao=-4]{ctexart}",
+            r"\usepackage{amsmath,amssymb,graphicx,lastpage,fancyhdr,tcolorbox}",
+            r"\tcbuselibrary{breakable}",
+            r"\newtcolorbox{problembox}[1]{breakable,title=#1}",
+            r"\newtcolorbox{answerbox}{breakable,title=最终答案}",
+            r"\pagestyle{fancy}",
+            r"\cfoot{\thepage/\pageref{LastPage}}",
+            r"\begin{document}",
+        ]
+        if payload.get("figure_needed") and image_paths:
+            lines.append(r"\section*{例图}")
+            for image_path in image_paths:
+                include_path = image_path
+                if job_dir is not None:
+                    try:
+                        include_path = image_path.relative_to(job_dir)
+                    except ValueError:
+                        pass
+                lines.append(rf"\includegraphics[width=0.82\linewidth]{{{include_path.as_posix()}}}")
+        lines.extend([r"\section*{答案解析}", r"\begin{problembox}{第 1 题}"])
+        steps = payload.get("steps") or []
+        for index, step in enumerate(steps, start=1):
+            lines.append(rf"\paragraph{{步骤 {index}}}")
+            lines.extend(render_text_block(str(step)))
+        lines.append(r"\end{problembox}")
+        formulas = payload.get("key_formulas") or []
+        if formulas:
+            lines.append(r"\section*{关键公式与依据}")
+            for formula in formulas:
+                lines.extend(render_text_block(str(formula)))
+        lines.extend([r"\section*{最终答案}", r"\begin{answerbox}"])
+        final_answer = str(payload.get("final_answer") or "")
+        choice = str(payload.get("choice") or "").strip()
+        if choice and len(choice) <= 8 and "。" not in choice and "，" not in choice:
+            lines.append(rf"\[\boxed{{\text{{{latex_escape(choice)}}}}}\]")
+        else:
+            if choice:
+                lines.append("选择依据：" + render_inline_math(choice.replace("③", "条件（3）")))
+            lines.extend(render_text_block(final_answer))
+        lines.append(r"\end{answerbox}")
+        uncertainty = str(payload.get("uncertainty") or "").strip()
+        if uncertainty:
+            lines.append(r"\paragraph{说明}")
+            lines.extend(render_text_block(uncertainty))
+        lines.append(r"\end{document}")
+        return "\n".join(lines) + "\n"
+
+    async def request_latex_regeneration(
+        self,
+        job_dir: Path,
+        image_paths: list[Path],
+        previous_output: str,
+        log_path: Path,
+        accuracy_mode: str = "standard",
+        progress_callback: ProgressCallback | None = None,
+    ) -> tuple[str | None, str]:
+        payload = self.parse_solution_payload(previous_output)
+        if payload is None:
+            return None, previous_output
+        return self.build_answer_tex(payload, image_paths, job_dir), "regenerated full latex"
+
+    async def repair_latex_document(
+        self,
+        job_dir: Path,
+        tex_source: str,
+        compile_output: str,
+        log_path: Path,
+        accuracy_mode: str = "standard",
+        progress_callback: ProgressCallback | None = None,
+    ) -> str | None:
+        return None
 
     def parse_agent_message(self, stdout_text: str) -> str | None:
         last_message = None
@@ -256,6 +402,7 @@ class CodexWorker:
         self,
         job_dir: Path,
         image_paths: list[Path],
+        accuracy_mode: str = "standard",
         progress_callback: ProgressCallback | None = None,
     ) -> WorkerResult:
         (job_dir / "logs").mkdir(parents=True, exist_ok=True)
@@ -286,17 +433,18 @@ class CodexWorker:
             report_progress("Preparing uploaded screenshots.")
             prepared_images = self.prepare_image_inputs(job_dir, image_paths)
             report_progress("Starting solving model.")
-            command = self.build_command(job_dir, prepared_images)
+            command = self.build_command(job_dir, prepared_images, accuracy_mode=accuracy_mode)
             process = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=self.build_codex_env(),
             )
             report_progress("Model is solving the problem.")
             stdout, stderr, pdf_stage_reported = await self.wait_for_process_output(
                 process,
-                self.build_prompt(),
+                self.build_prompt(accuracy_mode=accuracy_mode),
                 pdf_path,
                 progress_callback,
             )
@@ -327,12 +475,67 @@ class CodexWorker:
         stderr_text = (stderr or b"").decode("utf-8", errors="ignore")
         combined = stdout_text + "\n" + stderr_text
         log_path.write_text(combined, encoding="utf-8")
-        if not pdf_stage_reported:
-            report_progress("Checking generated PDF output.")
 
         agent_message = self.parse_agent_message(stdout_text) or ""
         if agent_message:
             raw_output_path.write_text(agent_message, encoding="utf-8")
+
+        tex_source = self.parse_latex_document(agent_message)
+        summary = "Generated LaTeX answer document."
+        if tex_source is None and agent_message:
+            tex_source, regeneration_message = await self.request_latex_regeneration(
+                job_dir,
+                prepared_images,
+                agent_message,
+                log_path,
+                accuracy_mode=accuracy_mode,
+                progress_callback=progress_callback,
+            )
+            if tex_source is not None:
+                summary = "Regenerated full LaTeX answer document."
+                raw_output_path.write_text(regeneration_message, encoding="utf-8")
+
+        if tex_source is not None:
+            tex_path = job_dir / "answer.tex"
+            tex_path.write_text(tex_source, encoding="utf-8")
+            compile_result = await self.compile_pdf(job_dir, tex_path, log_path, progress_callback=progress_callback)
+            if compile_result.error is not None:
+                repaired_tex = await self.repair_latex_document(
+                    job_dir,
+                    tex_source,
+                    compile_result.output,
+                    log_path,
+                    accuracy_mode=accuracy_mode,
+                    progress_callback=progress_callback,
+                )
+                if repaired_tex is not None:
+                    tex_path.write_text(repaired_tex, encoding="utf-8")
+                    compile_result = await self.compile_pdf(
+                        job_dir,
+                        tex_path,
+                        log_path,
+                        progress_callback=progress_callback,
+                    )
+            if compile_result.pdf_path is not None and compile_result.error is None:
+                return WorkerResult(
+                    status="succeeded",
+                    pdf_path=compile_result.pdf_path,
+                    summary=summary,
+                    error=None,
+                    raw_message=agent_message,
+                    raw_output_path=raw_output_path if raw_output_path.exists() else None,
+                    log_path=log_path,
+                )
+            error_message = compile_result.error or "XeLaTeX finished but result/answer.pdf was not produced."
+            return WorkerResult(
+                status="failed",
+                pdf_path=None,
+                summary=None,
+                error=error_message,
+                raw_message=agent_message,
+                raw_output_path=raw_output_path if raw_output_path.exists() else None,
+                log_path=log_path,
+            )
 
         if pdf_path.exists():
             summary = agent_message.strip() or "PDF generated successfully."
@@ -347,8 +550,6 @@ class CodexWorker:
             )
 
         error_message = agent_message.strip() or "Codex finished but result/answer.pdf was not produced."
-        if "answer.pdf" not in error_message:
-            error_message = f"{error_message} result/answer.pdf was not produced."
         return WorkerResult(
             status="failed",
             pdf_path=None,

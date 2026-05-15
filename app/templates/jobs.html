@@ -42,11 +42,11 @@
           <h1>发起新任务</h1>
         </header>
         <div class="panel">
-          <p class="subtle">支持 png/jpg/jpeg/webp，单次最多 5 张。</p>
+          <p class="subtle">支持 图片 / PDF，单次最多 5 个文件。</p>
           <form id="upload-form" class="stack-form">
             <label class="file-input">
-              <span>选择截图</span>
-              <input type="file" name="files" accept=".png,.jpg,.jpeg,.webp" multiple required>
+              <span>选择图片 / PDF</span>
+              <input type="file" name="files" accept=".png,.jpg,.jpeg,.webp,.pdf" multiple required>
             </label>
             <button class="btn" type="submit">提交</button>
           </form>
@@ -62,6 +62,11 @@
         <div id="job-detail" class="panel detail-empty">请选择左侧任务。</div>
       </div>
     </section>
+    <nav class="bottom-nav">
+      <button class="nav-item" type="button">新任务</button>
+      <button class="nav-item" type="button">历史/结果</button>
+    </nav>
+    <div class="mobile-job-list"></div>
   </main>
   <script src="/static/app.js"></script>
 </body>

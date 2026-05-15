@@ -7,13 +7,17 @@ from tkinter import ttk
 
 import httpx
 
+from app.config import Settings
 from app.control import ControllerSnapshot, WebsiteController
 from app.tailscale import TailscaleServeController, TailscaleServeStatus
 
 
 SERVER_BIND_HOST = "0.0.0.0"
 LOCAL_ACCESS_HOST = "127.0.0.1"
-SERVER_PORT = 8080
+
+
+def server_port() -> int:
+    return Settings().PORT
 
 
 def build_controller(project_root: Path) -> WebsiteController:
@@ -23,7 +27,7 @@ def build_controller(project_root: Path) -> WebsiteController:
         python_executable=python_executable,
         data_dir=project_root / "data",
         host=SERVER_BIND_HOST,
-        port=SERVER_PORT,
+        port=server_port(),
         access_host=LOCAL_ACCESS_HOST,
     )
 
@@ -120,7 +124,7 @@ def format_tailscale_message(status: TailscaleServeStatus) -> str:
 
 
 def local_access_url() -> str:
-    return f"http://{LOCAL_ACCESS_HOST}:{SERVER_PORT}"
+    return f"http://{LOCAL_ACCESS_HOST}:{server_port()}"
 
 
 class ControlPanel:
@@ -518,7 +522,7 @@ class ControlPanel:
         if site_snapshot.state != "running":
             self.message_var.set("请先启动网站，再启动 Tailscale Serve。")
             return
-        status = self.tailscale_controller.start(local_port=SERVER_PORT)
+        status = self.tailscale_controller.start(local_port=server_port())
         self.refresh_tailscale(silent=True)
         self.message_var.set(format_tailscale_message(status))
 

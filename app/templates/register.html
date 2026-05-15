@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>注册 | LAN Math Solver</title>
+  <link rel="icon" href="/static/favicon.svg?v=favicon-20260513" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css?v=billing-20260513">
+</head>
+<body>
+  <main class="auth">
+    <h1>创建账号</h1>
+    {% if error %}
+    <div class="alert">{{ error }}</div>
+    {% endif %}
+    <form method="post" action="/register" class="stack-form">
+      <label>
+        <span>用户名</span>
+        <input type="text" name="username" required>
+      </label>
+      <label>
+        <span>密码</span>
+        <input type="password" name="password" required>
+      </label>
+      <button class="btn" type="submit">注册</button>
+    </form>
+    <p class="auth-link"><a href="/login">已有账号，去登录</a></p>
+  </main>
+</body>
+</html>

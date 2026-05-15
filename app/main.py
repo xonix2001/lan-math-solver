@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import os
 import re
 import secrets
@@ -389,10 +390,15 @@ def serialize_job_events(events: list[dict], limit: int = 20) -> list[dict]:
 def serialize_job_for_client(job: dict) -> dict:
     return {
         "id": job["id"],
+        "title": job.get("title") or job["id"],
         "status": job["status"],
         "created_at": job["created_at"],
         "started_at": job["started_at"],
         "finished_at": job["finished_at"],
+        "accuracy_mode": job.get("accuracy_mode", "standard"),
+        "estimated_cost": job.get("estimated_cost", 0),
+        "final_cost": job.get("final_cost"),
+        "billing_status": job.get("billing_status", "none"),
         "has_pdf": bool(job["status"] == "succeeded" and job["pdf_path"]),
     }
 
@@ -455,6 +461,7 @@ async def run_job(app: FastAPI, job_id: str) -> None:
     result = await worker.run(
         job_dir,
         image_paths,
+        accuracy_mode=job.get("accuracy_mode", "standard"),
         progress_callback=lambda message: db.transition_job(job_id, "running", message),
     )
     apply_worker_result(db, job_id, result)
@@ -465,7 +472,7 @@ def create_app(overrides: dict | None = None) -> FastAPI:
     settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
     settings.TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
     settings.STATIC_DIR.mkdir(parents=True, exist_ok=True)
-    db = Database(settings.DATABASE_PATH)
+    db = Database(settings.DATABASE_PATH, seed_user_credits=getattr(settings, "INITIAL_USER_CREDITS", 0.0))
     queue = QueueManager(db, settings.DATA_DIR, settings.WORKER_SLOTS)
     admin_settings = AdminSettingsStore(settings.ADMIN_SETTINGS_PATH, settings)
     worker = CodexWorker(settings, admin_settings)
@@ -506,6 +513,30 @@ def create_app(overrides: dict | None = None) -> FastAPI:
     app.state.templates = templates
     app.state.running_tasks = set()
 
+    def request_scheme(request: Request) -> str:
+        cf_visitor = request.headers.get("cf-visitor")
+        if cf_visitor:
+            try:
+                scheme = json.loads(cf_visitor).get("scheme")
+            except json.JSONDecodeError:
+                scheme = None
+            if scheme:
+                return str(scheme)
+        forwarded = request.headers.get("x-forwarded-proto")
+        if forwarded:
+            return forwarded.split(",", 1)[0].strip()
+        return request.url.scheme
+
+    @app.middleware("http")
+    async def https_middleware(request: Request, call_next):
+        if settings.PUBLIC_HTTPS and settings.FORCE_HTTPS_REDIRECT and request_scheme(request) != "https":
+            url = request.url.replace(scheme="https")
+            return RedirectResponse(str(url), status_code=308)
+        response = await call_next(request)
+        if settings.PUBLIC_HTTPS:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        return response
+
     def current_user(request: Request):
         token = request.cookies.get("session_token")
         user_id = app.state.sessions.get_user_id(token)
@@ -523,7 +554,7 @@ def create_app(overrides: dict | None = None) -> FastAPI:
 
     def require_admin(request: Request):
         user = require_user(request)
-        if user["username"] != "admin":
+        if not user.get("is_admin"):
             raise HTTPException(status_code=403, detail="Admin only.")
         return user
 
@@ -542,6 +573,39 @@ def create_app(overrides: dict | None = None) -> FastAPI:
             "codex_enabled": app.state.settings.CODEX_ENABLED,
             **app.state.admin_settings.get(),
         }
+
+    @app.get("/register", response_class=HTMLResponse)
+    async def register_page(request: Request):
+        return templates.TemplateResponse(request, "register.html", {"request": request, "error": None})
+
+    @app.post("/register")
+    async def register(
+        request: Request,
+        username: Annotated[str, Form()],
+        password: Annotated[str, Form()],
+    ):
+        if len(password) < 6:
+            return templates.TemplateResponse(
+                request,
+                "register.html",
+                {"request": request, "error": "Password must be at least 6 characters."},
+                status_code=400,
+            )
+        try:
+            user_id = app.state.db.create_user(username, password)
+        except Exception:
+            return templates.TemplateResponse(
+                request,
+                "register.html",
+                {"request": request, "error": "Username is unavailable."},
+                status_code=400,
+            )
+        token = app.state.sessions.create(user_id)
+        app.state.db.record_auth_event(username, "login", token)
+        app.state.db.upsert_active_session(token, user_id, username)
+        response = RedirectResponse("/jobs", status_code=303)
+        response.set_cookie("session_token", token, httponly=True, samesite="lax")
+        return response
 
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request):
@@ -619,6 +683,61 @@ def create_app(overrides: dict | None = None) -> FastAPI:
             "account_summary": build_account_summary(app.state.db, jobs),
         }
 
+    @app.get("/admin", response_class=HTMLResponse)
+    async def admin_page(request: Request, user=Depends(require_admin)):
+        return templates.TemplateResponse(request, "admin.html", {"request": request, "user": user})
+
+    @app.get("/admin/users")
+    async def admin_users(user=Depends(require_admin)):
+        return app.state.db.list_users()
+
+    @app.post("/admin/users")
+    async def admin_create_user(payload: dict, user=Depends(require_admin)):
+        user_id = app.state.db.create_user(
+            str(payload.get("username", "")),
+            str(payload.get("password", "")),
+            bool(payload.get("is_admin", False)),
+        )
+        return app.state.db.get_user_by_id(user_id)
+
+    @app.post("/admin/users/{user_id}/disable")
+    async def admin_disable_user(user_id: str, user=Depends(require_admin)):
+        if user_id == user["id"]:
+            raise HTTPException(status_code=400, detail="Cannot disable yourself.")
+        if not app.state.db.set_user_active(user_id, False):
+            raise HTTPException(status_code=404, detail="User not found.")
+        return {"ok": True}
+
+    @app.post("/admin/users/{user_id}/enable")
+    async def admin_enable_user(user_id: str, user=Depends(require_admin)):
+        if not app.state.db.set_user_active(user_id, True):
+            raise HTTPException(status_code=404, detail="User not found.")
+        return {"ok": True}
+
+    @app.post("/admin/users/{user_id}/password")
+    async def admin_reset_password(user_id: str, payload: dict, user=Depends(require_admin)):
+        if not app.state.db.update_user_password(user_id, str(payload.get("password", ""))):
+            raise HTTPException(status_code=404, detail="User not found.")
+        return {"ok": True}
+
+    @app.post("/admin/users/{user_id}/recharge")
+    async def admin_recharge_user(user_id: str, payload: dict, user=Depends(require_admin)):
+        try:
+            balance = app.state.db.add_user_credits(user_id, float(payload.get("amount", 0)), str(payload.get("note", "")))
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if balance is None:
+            raise HTTPException(status_code=404, detail="User not found.")
+        return {"balance_credits": balance}
+
+    @app.get("/admin/credits")
+    async def admin_credits(user=Depends(require_admin)):
+        return app.state.db.list_all_credit_transactions()
+
+    @app.get("/api/credits")
+    async def user_credits(user=Depends(require_user)):
+        return app.state.db.list_credit_transactions(user["id"])
+
     @app.post("/admin/settings/model")
     async def update_model_settings(payload: ModelSettingsPayload, user=Depends(require_admin)):
         return app.state.admin_settings.update(payload.codex_model, payload.codex_reasoning_effort)
@@ -635,6 +754,7 @@ def create_app(overrides: dict | None = None) -> FastAPI:
     @app.post("/jobs")
     async def create_job(
         request: Request,
+        accuracy_mode: Annotated[str, Form()] = "standard",
         files: list[UploadFile] = File(...),
         user=Depends(require_user),
     ):
@@ -654,10 +774,19 @@ def create_app(overrides: dict | None = None) -> FastAPI:
                 raise HTTPException(status_code=400, detail=f"File too large: {upload.filename}")
             validated.append((upload, content))
 
-        job_id = app.state.db.create_job(
-            user_id=user["id"],
-            original_filenames=[upload.filename or "upload" for upload, _ in validated],
-        )
+        mode = accuracy_mode if accuracy_mode in {"standard", "high"} else "standard"
+        estimated_cost = float(len(validated) * (3 if mode == "high" else 1))
+        try:
+            job_id = app.state.db.create_job(
+                user_id=user["id"],
+                original_filenames=[upload.filename or "upload" for upload, _ in validated],
+                accuracy_mode=mode,
+                estimated_cost=estimated_cost,
+            )
+        except ValueError as error:
+            if str(error) == "Insufficient credits.":
+                raise HTTPException(status_code=402, detail=str(error)) from error
+            raise
         job_dir = app.state.queue.ensure_job_dirs(job_id)
         for index, (upload, content) in enumerate(validated, start=1):
             suffix = Path(upload.filename or "").suffix.lower()
@@ -667,7 +796,10 @@ def create_app(overrides: dict | None = None) -> FastAPI:
             app.state.db.add_job_file(job_id, stored_name, upload.filename or stored_name)
         return {
             "job_id": job_id,
+            "title": job_id,
             "status": "queued",
+            "estimated_cost": estimated_cost,
+            "balance_credits": app.state.db.get_user_by_id(user["id"])["balance_credits"],
             "queue_position": app.state.db.queued_job_position(job_id),
         }
 
@@ -678,11 +810,53 @@ def create_app(overrides: dict | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Job not found.")
         return {
             "job": serialize_job_for_client(job),
+            "files": [
+                {
+                    **file,
+                    "preview_url": f"/jobs/{job_id}/files/{file['stored_name']}",
+                }
+                for file in app.state.db.list_job_files(job_id)
+            ],
             "progress": build_progress(app.state.db, job),
             "timing": build_timing(app.state.db, job),
             "events": serialize_job_events(app.state.db.list_job_events(job_id)),
             "queue_position": app.state.db.queued_job_position(job_id),
         }
+
+    @app.get("/jobs/{job_id}/files/{stored_name}")
+    async def preview_upload(job_id: str, stored_name: str, user=Depends(require_user)):
+        job = app.state.db.get_job_for_user(job_id, user["id"])
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        files = app.state.db.list_job_files(job_id)
+        if stored_name not in {file["stored_name"] for file in files}:
+            raise HTTPException(status_code=404, detail="File not found.")
+        return FileResponse(app.state.queue.job_dir(job_id) / "uploads" / stored_name)
+
+    @app.post("/jobs/{job_id}/retry")
+    async def retry_job(job_id: str, user=Depends(require_user)):
+        job = app.state.db.get_job_for_user(job_id, user["id"])
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        files = app.state.db.list_job_files(job_id)
+        estimated_cost = float(job.get("estimated_cost") or 0)
+        try:
+            new_job_id = app.state.db.create_job(
+                user_id=user["id"],
+                original_filenames=[file["original_name"] for file in files],
+                accuracy_mode=job.get("accuracy_mode", "standard"),
+                estimated_cost=estimated_cost,
+            )
+        except ValueError as error:
+            if str(error) == "Insufficient credits.":
+                raise HTTPException(status_code=402, detail=str(error)) from error
+            raise
+        old_upload_dir = app.state.queue.job_dir(job_id) / "uploads"
+        new_job_dir = app.state.queue.ensure_job_dirs(new_job_id)
+        for file in files:
+            shutil.copy2(old_upload_dir / file["stored_name"], new_job_dir / "uploads" / file["stored_name"])
+            app.state.db.add_job_file(new_job_id, file["stored_name"], file["original_name"])
+        return {"job_id": new_job_id, "status": "queued", "queue_position": app.state.db.queued_job_position(new_job_id)}
 
     @app.get("/jobs/{job_id}/download")
     async def download_job(job_id: str, user=Depends(require_user)):

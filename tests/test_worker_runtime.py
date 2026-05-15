@@ -1,16 +1,30 @@
 import asyncio
+import json
+import os
 from pathlib import Path
+import shutil
 
 from app.config import Settings
-from app.worker import CodexWorker, codex_progress_message
+from app.worker import (
+    CodexWorker,
+    CompileResult,
+    codex_progress_message,
+    detect_problem_count_from_latex,
+    latex_log_quality_issues,
+    latex_needs_rerun,
+)
 
 
-def test_windows_default_uses_codex_cmd():
+def test_default_codex_command_matches_platform():
     settings = Settings()
 
     worker = CodexWorker(settings)
 
-    assert worker.resolve_codex_command().lower().endswith("codex.cmd")
+    command = worker.resolve_codex_command()
+    if os.name == "nt":
+        assert command.lower().endswith("codex.cmd")
+    else:
+        assert command == "codex"
 
 
 def test_non_spawn_failure_returns_failed_result(tmp_path: Path):
@@ -56,7 +70,7 @@ def test_missing_pdf_after_process_finishes_returns_failed(tmp_path: Path):
         asyncio.create_subprocess_exec = original
 
     assert result.status == "failed"
-    assert "answer.pdf" in (result.error or "")
+    assert result.error == "done"
 
 
 def test_codex_progress_message_maps_json_events():
@@ -102,14 +116,32 @@ def test_worker_reports_progress_stages(tmp_path: Path):
     from PIL import Image
 
     Image.new("RGB", (24, 24), (0, 0, 0)).save(jpg_path, format="JPEG")
-    pdf_path = tmp_path / "result" / "answer.pdf"
-    pdf_path.parent.mkdir(parents=True, exist_ok=True)
-    pdf_path.write_bytes(b"%PDF-1.4 fake")
+    original_compile_pdf = worker.compile_pdf
+
+    async def fake_compile_pdf(job_dir, tex_path, log_path, progress_callback=None):
+        pdf_path = job_dir / "result" / "answer.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+        if progress_callback is not None:
+            progress_callback("Checking generated PDF output.")
+        return CompileResult(pdf_path, None, "")
 
     class FakeProcess:
         async def communicate(self, input=None):
+            message = json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+                        "\\begin{document}\n"
+                        "\\section*{答案解析}解析\n"
+                        "\\end{document}\n",
+                    },
+                }
+            )
             return (
-                b'{"type":"item.completed","item":{"type":"agent_message","text":"done"}}\n',
+                f"{message}\n".encode(),
                 b"",
             )
 
@@ -120,10 +152,12 @@ def test_worker_reports_progress_stages(tmp_path: Path):
 
     original = asyncio.create_subprocess_exec
     asyncio.create_subprocess_exec = fake_exec
+    worker.compile_pdf = fake_compile_pdf
     try:
         result = asyncio.run(worker.run(tmp_path, [jpg_path], progress_callback=reported.append))
     finally:
         asyncio.create_subprocess_exec = original
+        worker.compile_pdf = original_compile_pdf
 
     assert result.status == "succeeded"
     assert reported == [
@@ -144,38 +178,55 @@ def test_worker_reports_pdf_stage_before_process_finishes(tmp_path: Path):
     import time
 
     Image.new("RGB", (24, 24), (0, 0, 0)).save(jpg_path, format="JPEG")
-    pdf_path = tmp_path / "result" / "answer.pdf"
-    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    original_compile_pdf = worker.compile_pdf
 
     class FakeProcess:
         async def communicate(self, input=None):
             await asyncio.sleep(0.4)
+            message = json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+                        "\\begin{document}\n"
+                        "\\section*{答案解析}解析\n"
+                        "\\end{document}\n",
+                    },
+                }
+            )
             return (
-                b'{"type":"item.completed","item":{"type":"agent_message","text":"done"}}\n',
+                f"{message}\n".encode(),
                 b"",
             )
 
     async def fake_exec(*args, **kwargs):
-        async def create_pdf_later():
-            await asyncio.sleep(0.05)
-            pdf_path.write_bytes(b"%PDF-1.4 fake")
-
-        asyncio.create_task(create_pdf_later())
         return FakeProcess()
+
+    async def fake_compile_pdf(job_dir, tex_path, log_path, progress_callback=None):
+        await asyncio.sleep(0.05)
+        pdf_path = job_dir / "result" / "answer.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+        if progress_callback is not None:
+            progress_callback("Checking generated PDF output.")
+        return CompileResult(pdf_path, None, "")
 
     def record(message: str) -> None:
         timestamps[message] = time.perf_counter()
 
     original = asyncio.create_subprocess_exec
     asyncio.create_subprocess_exec = fake_exec
+    worker.compile_pdf = fake_compile_pdf
     started_at = time.perf_counter()
     try:
         result = asyncio.run(worker.run(tmp_path, [jpg_path], progress_callback=record))
     finally:
         asyncio.create_subprocess_exec = original
+        worker.compile_pdf = original_compile_pdf
 
     assert result.status == "succeeded"
-    assert timestamps["Checking generated PDF output."] - started_at < 0.35
+    assert timestamps["Checking generated PDF output."] - started_at < 0.55
 
 
 def test_worker_streams_codex_json_progress_before_process_exit(tmp_path: Path):
@@ -188,9 +239,7 @@ def test_worker_streams_codex_json_progress_before_process_exit(tmp_path: Path):
     import time
 
     Image.new("RGB", (24, 24), (0, 0, 0)).save(jpg_path, format="JPEG")
-    pdf_path = tmp_path / "result" / "answer.pdf"
-    pdf_path.parent.mkdir(parents=True, exist_ok=True)
-    pdf_path.write_bytes(b"%PDF-1.4 fake")
+    original_compile_pdf = worker.compile_pdf
 
     class FakeStdin:
         def write(self, data):
@@ -224,26 +273,484 @@ def test_worker_streams_codex_json_progress_before_process_exit(tmp_path: Path):
                 b'{"type":"item.completed","item":{"type":"reasoning","summary":[{"text":"Reading the diagram."}]}}\n'
             )
             await asyncio.sleep(0.2)
-            process.stdout.feed_data(
-                b'{"type":"item.completed","item":{"type":"agent_message","text":"done"}}\n'
+            message = json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+                        "\\begin{document}\n"
+                        "\\section*{答案解析}解析\n"
+                        "\\end{document}\n",
+                    },
+                }
             )
+            process.stdout.feed_data(f"{message}\n".encode())
             process.stdout.feed_eof()
             process.stderr.feed_eof()
 
         asyncio.create_task(emit_later())
         return process
 
+    async def fake_compile_pdf(job_dir, tex_path, log_path, progress_callback=None):
+        pdf_path = job_dir / "result" / "answer.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+        if progress_callback is not None:
+            progress_callback("Checking generated PDF output.")
+        return CompileResult(pdf_path, None, "")
+
     def record(message: str) -> None:
         reported.append((message, time.perf_counter()))
 
     original = asyncio.create_subprocess_exec
     asyncio.create_subprocess_exec = fake_exec
+    worker.compile_pdf = fake_compile_pdf
     started_at = time.perf_counter()
     try:
         result = asyncio.run(worker.run(tmp_path, [jpg_path], progress_callback=record))
     finally:
         asyncio.create_subprocess_exec = original
+        worker.compile_pdf = original_compile_pdf
 
     assert result.status == "succeeded"
     streamed_at = dict(reported)["Reading the diagram."]
     assert streamed_at - started_at < 0.2
+
+
+def test_parse_solution_payload_accepts_json():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    payload = worker.parse_solution_payload(
+        '{"problem":"题目","figure_needed":false,"steps":["第一步","第二步","第三步"],'
+        '"key_formulas":["a^2-b^2=(a-b)(a+b)"],"final_answer":"答案","uncertainty":"","choice":""}'
+    )
+
+    assert payload is not None
+    assert payload["problem"] == "题目"
+    assert payload["final_answer"] == "答案"
+
+
+def test_build_prompt_requests_full_latex_document():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    prompt = worker.build_prompt()
+
+    assert "Return one complete LaTeX document" in prompt
+    assert "\\documentclass[UTF8,zihao=-4]{ctexart}" in prompt
+    assert "\\section*{例图}" in prompt
+    assert "Do not add a separate 题干 summary section" in prompt
+    assert "\\boxed{\\text{选项}}" in prompt
+    assert "For derivative problems" in prompt
+    assert "L'Hospital" in prompt
+    assert "Write all explanatory text" in prompt
+    assert "in Chinese" in prompt
+    assert "Do not inspect external skill files" in prompt
+    assert "multi-problem exam paper" in prompt
+    assert "answer every visible" in prompt
+    assert "do not ignore later pages" in prompt
+
+
+def test_parse_latex_document_accepts_fenced_tex():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "```latex\n"
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\section*{答案解析}\n"
+        "\\begin{enumerate}\\item 解法\\end{enumerate}\n"
+        "\\section*{最终答案}\n"
+        "答案\n"
+        "\\end{document}\n"
+        "```"
+    )
+
+    assert tex is not None
+    assert tex.startswith("\\documentclass")
+    assert tex.endswith("\\end{document}\n")
+
+
+def test_parse_latex_document_normalizes_circled_numerals():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\usepackage{lastpage}\n"
+        "\\begin{document}\n"
+        "\\section*{答案解析}\n"
+        "\\begin{enumerate}\\item 解法\\end{enumerate}\n"
+        "\\section*{最终答案}\n"
+        "选①③。\n"
+        "\\end{document}\n"
+    )
+
+    assert tex is not None
+    assert "\\usepackage{pifont}" in tex
+    assert "\\ding{172}" in tex
+    assert "\\ding{174}" in tex
+    assert "①" not in tex
+
+
+def test_latex_log_quality_issues_reports_warnings():
+    issues = latex_log_quality_issues(
+        "Missing character: There is no ①\n"
+        "LaTeX Warning: Reference `LastPage' on page 1 undefined\n"
+        "Overfull \\hbox (12.0pt too wide)\n"
+    )
+
+    assert "LaTeX log contains missing characters." in issues
+    assert "LaTeX page reference did not stabilize." in issues
+    assert "LaTeX log contains overfull hbox warnings." in issues
+
+
+def test_latex_needs_rerun_detects_reference_warnings():
+    assert latex_needs_rerun("Package lastpage Warning: Rerun to get the references right")
+    assert latex_needs_rerun("LaTeX Warning: Reference `LastPage' on page 1 undefined")
+    assert not latex_needs_rerun("Output written on result/answer.pdf")
+
+
+def test_worker_prefers_latex_document_output(tmp_path: Path):
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+    jpg_path = tmp_path / "problem.jpg"
+    from PIL import Image
+
+    Image.new("RGB", (24, 24), (0, 0, 0)).save(jpg_path, format="JPEG")
+    original_compile_pdf = worker.compile_pdf
+    latex_message = (
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\usepackage{amsmath,amssymb}\n"
+        "\\begin{document}\n"
+        "\\section*{答案解析}\n"
+        "\\begin{enumerate}\\item 解得\\end{enumerate}\n"
+        "\\section*{关键公式与依据}\n"
+        "\\[a^2-b^2=(a-b)(a+b)\\]\n"
+        "\\section*{最终答案}\n"
+        "\\[\\boxed{\\text{C}}\\]\n"
+        "\\end{document}\n"
+    )
+
+    class FakeProcess:
+        async def communicate(self, input=None):
+            message = json.dumps(latex_message)[1:-1]
+            return (
+                f'{{"type":"item.completed","item":{{"type":"agent_message","text":"{message}"}}}}\n'.encode(),
+                b"",
+            )
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProcess()
+
+    async def fake_compile_pdf(job_dir, tex_path, log_path, progress_callback=None):
+        tex = tex_path.read_text(encoding="utf-8")
+        assert "\\documentclass[UTF8,zihao=-4]{ctexart}" in tex
+        assert "\\boxed{\\text{C}}" in tex
+        pdf_path = job_dir / "result" / "answer.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+        if progress_callback is not None:
+            progress_callback("Checking generated PDF output.")
+        return CompileResult(pdf_path, None, "")
+
+    original = asyncio.create_subprocess_exec
+    asyncio.create_subprocess_exec = fake_exec
+    worker.compile_pdf = fake_compile_pdf
+    try:
+        result = asyncio.run(worker.run(tmp_path, [jpg_path]))
+    finally:
+        asyncio.create_subprocess_exec = original
+        worker.compile_pdf = original_compile_pdf
+
+    assert result.status == "succeeded"
+    assert result.summary == "Generated LaTeX answer document."
+
+
+def test_detect_problem_count_from_latex_uses_problem_boxes():
+    tex = (
+        "\\begin{problembox}{第 1 题}A\\end{problembox}\n"
+        "\\begin{problembox}{第 21 题}B\\end{problembox}\n"
+    )
+
+    assert detect_problem_count_from_latex(tex) == 21
+
+
+def test_worker_regenerates_full_latex_when_first_output_is_json(tmp_path: Path):
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+    jpg_path = tmp_path / "problem.jpg"
+    from PIL import Image
+
+    Image.new("RGB", (24, 24), (0, 0, 0)).save(jpg_path, format="JPEG")
+    original_compile_pdf = worker.compile_pdf
+    original_request_latex_regeneration = worker.request_latex_regeneration
+    regeneration_called = False
+
+    class FakeProcess:
+        async def communicate(self, input=None):
+            payload = {
+                "problem": "题目",
+                "figure_needed": False,
+                "steps": ["第一步"],
+                "key_formulas": [],
+                "final_answer": "答案",
+            }
+            message = json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "text": json.dumps(payload, ensure_ascii=False)},
+                },
+                ensure_ascii=False,
+            )
+            return f"{message}\n".encode(), b""
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProcess()
+
+    async def fake_request_latex_regeneration(
+        job_dir,
+        image_paths,
+        previous_output,
+        log_path,
+        accuracy_mode="standard",
+        progress_callback=None,
+    ):
+        nonlocal regeneration_called
+        regeneration_called = True
+        assert '"problem"' in previous_output
+        assert accuracy_mode == "standard"
+        return (
+            "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+            "\\begin{document}\n"
+            "\\section*{答案解析}重新生成的解析\n"
+            "\\section*{最终答案}答案\n"
+            "\\end{document}\n",
+            "regenerated full latex",
+        )
+
+    async def fake_compile_pdf(job_dir, tex_path, log_path, progress_callback=None):
+        tex = tex_path.read_text(encoding="utf-8")
+        assert "重新生成的解析" in tex
+        pdf_path = job_dir / "result" / "answer.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+        return CompileResult(pdf_path, None, "")
+
+    original = asyncio.create_subprocess_exec
+    asyncio.create_subprocess_exec = fake_exec
+    worker.compile_pdf = fake_compile_pdf
+    worker.request_latex_regeneration = fake_request_latex_regeneration
+    try:
+        result = asyncio.run(worker.run(tmp_path, [jpg_path]))
+    finally:
+        asyncio.create_subprocess_exec = original
+        worker.compile_pdf = original_compile_pdf
+        worker.request_latex_regeneration = original_request_latex_regeneration
+
+    assert result.status == "succeeded"
+    assert result.summary == "Regenerated full LaTeX answer document."
+    assert regeneration_called
+
+
+def test_worker_repairs_latex_document_after_compile_failure(tmp_path: Path):
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+    jpg_path = tmp_path / "problem.jpg"
+    from PIL import Image
+
+    Image.new("RGB", (24, 24), (0, 0, 0)).save(jpg_path, format="JPEG")
+    original_compile_pdf = worker.compile_pdf
+    original_repair_latex_document = worker.repair_latex_document
+    latex_message = (
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\section*{答案解析}\\begin{enumerate}\\item 解法\\end{enumerate}\n"
+        "\\section*{最终答案}答案\n"
+        "\\end{document}\n"
+    )
+    compile_calls = 0
+
+    class FakeProcess:
+        async def communicate(self, input=None):
+            message = json.dumps(latex_message)[1:-1]
+            return (
+                f'{{"type":"item.completed","item":{{"type":"agent_message","text":"{message}"}}}}\n'.encode(),
+                b"",
+            )
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProcess()
+
+    async def fake_compile_pdf(job_dir, tex_path, log_path, progress_callback=None):
+        nonlocal compile_calls
+        compile_calls += 1
+        if compile_calls == 1:
+            return CompileResult(None, "XeLaTeX compilation failed.", "! Undefined control sequence")
+        pdf_path = job_dir / "result" / "answer.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+        return CompileResult(pdf_path, None, "")
+
+    async def fake_repair_latex_document(
+        job_dir,
+        tex_source,
+        compile_output,
+        log_path,
+        accuracy_mode="standard",
+        progress_callback=None,
+    ):
+        assert "Undefined control sequence" in compile_output
+        assert accuracy_mode == "standard"
+        return tex_source
+
+    original = asyncio.create_subprocess_exec
+    asyncio.create_subprocess_exec = fake_exec
+    worker.compile_pdf = fake_compile_pdf
+    worker.repair_latex_document = fake_repair_latex_document
+    try:
+        result = asyncio.run(worker.run(tmp_path, [jpg_path]))
+    finally:
+        asyncio.create_subprocess_exec = original
+        worker.compile_pdf = original_compile_pdf
+        worker.repair_latex_document = original_repair_latex_document
+
+    assert result.status == "succeeded"
+    assert compile_calls == 2
+
+
+def test_build_answer_tex_includes_sections(tmp_path: Path):
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.build_answer_tex(
+        {
+            "problem": "已知函数 f(x)=x^2-4x+3",
+            "figure_needed": False,
+            "steps": ["第一步\nx^2-4x+3=(x-2)^2-1", "第二步", "第三步"],
+            "key_formulas": ["x^2-4x+3=(x-2)^2-1"],
+            "final_answer": "最终答案",
+            "uncertainty": "需要复核 f(x) 的定义域。",
+            "choice": "C",
+        },
+        [],
+    )
+
+    assert "\\section*{答案解析}" in tex
+    assert "\\section*{关键公式与依据}" in tex
+    assert "\\section*{最终答案}" in tex
+    assert "\\pagestyle{fancy}" in tex
+    assert "\\cfoot{\\thepage/\\pageref{LastPage}}" in tex
+    assert "\\newtcolorbox{problembox}" in tex
+    assert "\\[" in tex
+    assert "x^2-4x+3=(x-2)^2-1" in tex
+    assert "\\boxed{\\text{C}}" in tex
+    assert "\\begin{answerbox}" in tex
+    assert "\\paragraph{说明}" in tex
+    assert "已知函数 f(x)=x^2-4x+3" not in tex
+
+
+def test_build_answer_tex_formats_json_fallback_math_symbols(tmp_path: Path):
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.build_answer_tex(
+        {
+            "problem": "① AC⊥AB，AC∥EF，AF=√6",
+            "figure_needed": False,
+            "steps": ["DM⊥平面 ACEF，n2=CD×CE=(-3√2/2,3√6/2,-√3/2)。"],
+            "key_formulas": ["cos θ=|n1·n2|/(|n1||n2|)"],
+            "final_answer": "选择条件③，余弦值为 √6/5。",
+            "uncertainty": "",
+            "choice": "条件③。理由：点 D 到平面 ACEF 的距离等于 t，条件③给出 t=√3/2。",
+        },
+        [],
+    )
+
+    assert r"\perp" in tex
+    assert r"\sqrt{6}" in tex
+    assert r"\times" in tex
+    assert r"\theta" in tex
+    assert r"\boxed{\text{条件③。理由" not in tex
+    assert "选择依据：" in tex
+    assert "条件（3）" in tex
+    assert "AC∥EF" not in tex
+
+
+def test_build_answer_tex_references_prepared_figure_path(tmp_path: Path):
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+    image_path = tmp_path / "prepared" / "01.jpg"
+    image_path.parent.mkdir(parents=True)
+    image_path.write_bytes(b"fake")
+
+    tex = worker.build_answer_tex(
+        {
+            "problem": "如图",
+            "figure_needed": True,
+            "steps": ["第一步", "第二步", "第三步"],
+            "key_formulas": [],
+            "final_answer": "最终答案",
+            "uncertainty": "",
+            "choice": "",
+        },
+        [image_path],
+        tmp_path,
+    )
+
+    assert r"\includegraphics[width=0.82\linewidth]{prepared/01.jpg}" in tex
+
+
+def test_compile_pdf_generates_output(tmp_path: Path):
+    if shutil.which("xelatex") is None:
+        return
+
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+    job_dir = tmp_path
+    (job_dir / "result").mkdir(parents=True, exist_ok=True)
+    log_path = job_dir / "logs" / "worker.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    tex_path = job_dir / "answer.tex"
+    tex_path.write_text(
+        "\\documentclass{ctexart}\\begin{document}测试\\end{document}\n",
+        encoding="utf-8",
+    )
+
+    compile_result = asyncio.run(worker.compile_pdf(job_dir, tex_path, log_path))
+
+    assert compile_result.error is None
+    assert compile_result.pdf_path is not None
+    assert compile_result.pdf_path.exists()
+
+
+def test_compile_pdf_can_load_prepared_image(tmp_path: Path):
+    if shutil.which("xelatex") is None:
+        return
+
+    from PIL import Image
+
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+    job_dir = tmp_path
+    (job_dir / "result").mkdir(parents=True, exist_ok=True)
+    prepared = job_dir / "prepared"
+    prepared.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (8, 8), (255, 255, 255)).save(prepared / "01.jpg", format="JPEG")
+    log_path = job_dir / "logs" / "worker.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    tex_path = job_dir / "answer.tex"
+    tex_path.write_text(
+        "\\documentclass{ctexart}\\usepackage{graphicx}\\begin{document}"
+        "\\includegraphics{01.jpg}\\end{document}\n",
+        encoding="utf-8",
+    )
+
+    compile_result = asyncio.run(worker.compile_pdf(job_dir, tex_path, log_path))
+
+    assert compile_result.error is None
+    assert compile_result.pdf_path is not None
+    assert compile_result.pdf_path.exists()

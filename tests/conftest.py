@@ -28,6 +28,7 @@ def app(temp_paths: dict[str, Path]):
             "TEMPLATES_DIR": temp_paths["templates_dir"],
             "STATIC_DIR": temp_paths["static_dir"],
             "CODEX_ENABLED": False,
+            "INITIAL_USER_CREDITS": 100.0,
         }
     )
     return application

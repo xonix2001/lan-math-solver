@@ -2,7 +2,7 @@
 
 ## Project Summary
 
-This project is a Windows single-machine, LAN-accessible high-school math solving website.
+This project is a Windows-first and Linux-deployed high-school math solving website.
 
 Project root:
 
@@ -10,12 +10,13 @@ Project root:
 
 Core goals:
 
-- After login, a user uploads 1-5 screenshots belonging to the same math problem.
+- After login, a user uploads screenshots or PDFs belonging to the same math problem or exam paper.
 - The backend stores the job in SQLite and pushes it into a FIFO queue.
 - At most 3 solving jobs run concurrently.
-- The backend invokes local Codex through `codex exec`, using the existing `beijing-high-school-math-pdf` skill workflow.
+- The backend invokes local Codex through `codex exec`, using an embedded Beijing high-school math PDF prompt derived from the original skill workflow.
 - The fixed final artifact is `result/answer.pdf`.
 - Users can track job progress in the web UI, preview the PDF, and download the PDF.
+- Users have credit balances; jobs are precharged lightly and settled after the final LaTeX reveals the actual problem count.
 - A local desktop GUI starts, stops, opens, and monitors the website.
 
 ## Current Architecture
@@ -37,10 +38,12 @@ Storage:
 
 Main files:
 
-- `app/main.py`: FastAPI routes, scheduler loop, job launch entrypoint, admin monitor, model-setting endpoints
-- `app/worker.py`: `codex exec` invocation, image preprocessing, model/reasoning selection, PDF success check
+- `app/main.py`: FastAPI routes, scheduler loop, job launch entrypoint, admin monitor, model-setting endpoints, billing endpoints
+- `app/worker.py`: job orchestration, `codex exec` invocation, image/PDF preprocessing, model/reasoning selection, final title/problem-count extraction
+- `app/latex.py`: LaTeX extraction, normalization, JSON fallback rendering helpers, and log quality checks
+- `app/pdf.py`: XeLaTeX compilation with conditional second pass
 - `app/admin_settings.py`: persistence for GUI/admin-configurable model and reasoning settings
-- `app/db.py`: users, jobs, files, job events, auth audit history, active sessions
+- `app/db.py`: users, jobs, files, job events, auth audit history, active sessions, credit ledger
 - `app/queue.py`: queueing, worker-slot claiming, recovery on restart
 - `app/control.py`: start/stop/status probing for the website process
 - `gui.py`: local Tk GUI control panel and lightweight admin console
@@ -57,6 +60,8 @@ Main files:
 - When the user logs in later, completed jobs should still allow preview/download.
 - A user may only view their own jobs.
 - Admin capabilities are intentionally lightweight unless the user explicitly asks for a larger admin system.
+- Do not ask users to manually enter problem counts. The current billing UX is: precharge by uploaded file count, then settle after success using the final LaTeX problem boxes/title extraction.
+- Keep credit ledger details tucked behind a low-emphasis user action; the visible user-facing account state is the balance.
 
 ## Authentication
 
@@ -69,8 +74,9 @@ Seeded accounts:
 Current auth model:
 
 - Cookie session
+- Public registration at `GET/POST /register`
 - Logged-in users can create jobs, inspect their own jobs, preview PDFs, and download PDFs
-- `admin` is the admin account for queue/admin monitoring endpoints
+- `admin` is the admin account for queue/admin monitoring endpoints and manual credit recharge
 
 Admin monitoring includes:
 
@@ -78,6 +84,20 @@ Admin monitoring includes:
 - login/logout audit history
 - queued/running job visibility
 - per-account job summary
+- user list and manual recharge
+- global credit ledger
+
+Billing model:
+
+- User rows include `balance_credits`.
+- Jobs include `estimated_cost`, `final_cost`, `billing_status`, and `title`.
+- Credit movements are recorded in `credit_transactions`.
+- Submission precharges by uploaded file count and mode multiplier.
+- Failed/timed-out jobs refund the precharge.
+- Successful jobs settle to worker-computed final cost.
+- The worker derives problem count from final LaTeX, preferring `\begin{problembox}{第 n 题}` markers and falling back to `第 n 题`; if no multi-problem marker exists, it counts as 1.
+- Speed mode uses `gpt-5.5` with `model_reasoning_effort="medium"`.
+- Accuracy mode uses `gpt-5.5` with `model_reasoning_effort="xhigh"`.
 
 ## Worker Contract
 
@@ -99,6 +119,11 @@ Output contract:
 - The only hard success contract for the website is `result/answer.pdf` inside the job directory.
 - The website does not depend on structured JSON business output from the agent.
 - The agent's final text is only treated as log/summary material.
+- Preferred current agent output is a complete XeLaTeX-compatible `ctexart` document in Chinese.
+- The worker writes the LaTeX to `answer.tex`, normalizes common symbols such as `①②③`, compiles locally, scans compile warnings, and retries once with a LaTeX-repair prompt only if compilation fails.
+- The older JSON answer shape remains only as a compatibility fallback.
+- For multi-problem submissions, the prompt requires separate `problembox` wrappers per problem. Do not remove this; billing settlement depends on the final LaTeX having reliable problem markers.
+- Successful jobs update a human-readable `jobs.title` from the final LaTeX `题干` section so task lists are identifiable instead of hash-only.
 
 ## Important Debugging History
 
@@ -137,6 +162,23 @@ PDF endpoints:
 - Download: `GET /jobs/{job_id}/download`
 - Preview: `GET /jobs/{job_id}/preview`
 - ZIP download: `GET /jobs/{job_id}/download-zip`
+- Upload preview: `GET /jobs/{job_id}/uploads/{stored_name}`
+- Retry failed/timed-out job with original uploads: `POST /jobs/{job_id}/retry`
+- Current user: `GET /api/me`
+- User credit ledger: `GET /api/credits`
+- Registration: `GET /register`, `POST /register`
+- Admin page: `GET /admin`
+- Admin users: `GET /admin/users`, `POST /admin/users`
+- Admin recharge: `POST /admin/users/{user_id}/recharge`
+- Admin global credit ledger: `GET /admin/credits`
+
+Current web UX:
+
+- New-task upload supports images and PDFs, shows image thumbnails before submission, and lets users delete or reorder uploads.
+- Mobile shows a compact balance card on the new-task page.
+- The task list uses `jobs.title` as the visible title, not the hash id.
+- Job detail shows original uploaded image thumbnails alongside the generated PDF preview. Mobile does not embed PDFs; it offers open/download buttons.
+- Polling is faster while queued/running jobs exist and slower when the page is idle.
 
 ## GUI Expectations
 
@@ -178,6 +220,7 @@ Coverage areas include:
 - active session visibility
 - admin monitor endpoint payloads
 - GUI controller basics, model controls, and monitor refresh
+- registration, recharge, insufficient-credit blocking, refund/settlement, task title updates
 
 Before claiming a change is done, rerun:
 
@@ -185,6 +228,14 @@ Before claiming a change is done, rerun:
 cd C:\Users\11\Desktop\lan-math-solver
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m pytest -q
+```
+
+Linux deployed verification command:
+
+```bash
+cd /opt/lan-math-solver
+/opt/lan-math-solver/.venv/bin/python -m pytest -q
+curl http://127.0.0.1:8090/health
 ```
 
 Recommended manual flow:
@@ -198,7 +249,7 @@ Recommended manual flow:
 
 ## Known Risks / Follow-up
 
-- Real end-to-end validation with an actual Codex solving run may still need to be rerun.
+- Real end-to-end validation with an actual Codex solving run should be rerun after prompt or billing/title extraction changes.
 - Chinese text may look garbled in some PowerShell output; verify text in the browser and GUI where fidelity matters.
 - Keep the GUI/admin layer lightweight.
 - `Pillow` is part of dependencies and should remain installed.
@@ -206,10 +257,73 @@ Recommended manual flow:
 - The app uses `data/server.owner.pid` to prevent duplicate Uvicorn processes from corrupting recovery/scheduler ownership.
 - On restart, non-terminal jobs that already have `result/answer.pdf` should reconcile to `succeeded`.
 
+## 2026-05-12 Linux/WebUI Deployment Progress
+
+Current deployment target:
+
+- SSH: `hary@192.168.1.33`
+- OS: Ubuntu 24.04
+- App directory chosen for system deploy: `/opt/lan-math-solver`
+- Service port: `127.0.0.1:8090`
+- Existing Sub2API is already using Docker and host port `8080`; do not change or reuse `8080`.
+- Existing Cloudflare Tunnel is running in Docker. Add a new public hostname for this app that forwards to `http://127.0.0.1:8090`.
+
+Completed locally:
+
+- Added environment-driven Linux configuration in `app/config.py`.
+- Added admin account fields and migrations in SQLite: `is_admin`, `is_active`.
+- Added admin user management APIs:
+  - `GET /admin/users`
+  - `POST /admin/users`
+  - `POST /admin/users/{user_id}/password`
+  - `POST /admin/users/{user_id}/disable`
+  - `POST /admin/users/{user_id}/enable`
+- Added `/admin` Web management page and `app/static/admin.js`.
+- Added production cookie secure handling with `PUBLIC_HTTPS=true`.
+- Added deploy examples:
+  - `deploy/lan-math-solver.env.example`
+  - `deploy/lan-math-solver.service`
+  - `docs/linux-deploy.md`
+- Local test result: `python -m pytest -q` passed with `70 passed`.
+
+Completed on server:
+
+- Codex CLI exists at `/usr/bin/codex`.
+- `~/.codex/config.toml` uses custom provider `https://api.modelgate.website/v1`, model `gpt-5.5`.
+- API key login was written via `codex login --with-api-key`; `~/.codex/auth.json` and config are `0600`.
+- `codex login status` reports API-key login.
+- `python3.12-venv` was installed with sudo.
+- Current code snapshot was uploaded to `/opt/lan-math-solver`.
+- Standard venv was created at `/opt/lan-math-solver/.venv`.
+- Server dependency install completed successfully according to `/tmp/lms-pip.log`.
+
+Current deployment status as of 2026-05-13:
+
+- Active app directory: `/opt/lan-math-solver`
+- Active service command used in this session:
+  `/opt/lan-math-solver/.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8090`
+- Health check: `curl http://127.0.0.1:8090/health`
+- Server logs: `/opt/lan-math-solver/data/server.log`
+- Project-specific Codex home: `/opt/lan-math-solver/data/codex-home`
+- Project-specific Codex config uses provider `xuegao` with base URL `https://code.ddsst.online/v1`.
+- This isolates math-server Codex settings from `~/.codex` used by other projects.
+- Current admin password was changed to `123456` during this work session.
+- The existing `admin` user was granted 1000 credits for billing launch.
+- Latest full local test result after billing/title/mobile updates: `98 passed, 1 skipped`.
+
+Restart pattern used during active development:
+
+```bash
+pgrep -af 'uvicorn app.main:app|python -m uvicorn'
+kill <pid>
+setsid /opt/lan-math-solver/.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8090 > /opt/lan-math-solver/data/server.log 2>&1 < /dev/null &
+curl http://127.0.0.1:8090/health
+```
+
 ## Agent Instructions
 
 - Do not rewrite the solving core into a local OCR or symbolic math solver.
-- Continue using the existing `beijing-high-school-math-pdf` skill workflow as the solving core.
+- Keep the solving core as the embedded Beijing high-school math prompt that produces full Chinese LaTeX first.
 - Do not restore JSON schema output requirements.
 - Do not reinterpret the concurrency rule as "at most 3 logged-in users".
 - Do not add auto-start behavior unless explicitly asked.

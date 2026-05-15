@@ -16,7 +16,7 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-DEFAULT_USERS = [
+DEV_DEFAULT_USERS = [
     ("admin", "admin-pass"),
     ("teacher2", "teacher2-pass"),
     ("teacher3", "teacher3-pass"),
@@ -24,8 +24,19 @@ DEFAULT_USERS = [
 
 
 class Database:
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        initial_admin_username: str = "admin",
+        initial_admin_password: str | None = None,
+        seed_dev_users: bool = True,
+        seed_user_credits: float = 0.0,
+    ) -> None:
         self.db_path = Path(db_path)
+        self.initial_admin_username = initial_admin_username
+        self.initial_admin_password = initial_admin_password
+        self.seed_dev_users = seed_dev_users
+        self.seed_user_credits = seed_user_credits
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
@@ -42,7 +53,10 @@ class Database:
                     id TEXT PRIMARY KEY,
                     username TEXT NOT NULL UNIQUE,
                     password_hash TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    balance_credits REAL NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -59,6 +73,11 @@ class Database:
                     pdf_path TEXT,
                     raw_output_path TEXT,
                     log_path TEXT,
+                    accuracy_mode TEXT NOT NULL DEFAULT 'standard',
+                    title TEXT,
+                    estimated_cost REAL NOT NULL DEFAULT 0,
+                    final_cost REAL,
+                    billing_status TEXT NOT NULL DEFAULT 'none',
                     FOREIGN KEY(user_id) REFERENCES users(id)
                 );
 
@@ -95,17 +114,84 @@ class Database:
                     created_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS credit_transactions (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    job_id TEXT,
+                    amount REAL NOT NULL,
+                    balance_after REAL NOT NULL,
+                    transaction_type TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(user_id) REFERENCES users(id),
+                    FOREIGN KEY(job_id) REFERENCES jobs(id)
+                );
                 """
             )
-            for username, password in DEFAULT_USERS:
+            self._ensure_user_columns(connection)
+            self._ensure_job_columns(connection)
+            if self.seed_dev_users:
+                for username, password in DEV_DEFAULT_USERS:
+                    connection.execute(
+                        """
+                        INSERT OR IGNORE INTO users (
+                            id, username, password_hash, created_at, is_admin, is_active, balance_credits
+                        )
+                        VALUES (?, ?, ?, ?, ?, 1, ?)
+                        """,
+                        (
+                            str(uuid.uuid4()),
+                            username,
+                            pwd_context.hash(password),
+                            utcnow(),
+                            1 if username == "admin" else 0,
+                            self.seed_user_credits,
+                        ),
+                    )
+            if self.initial_admin_password:
                 connection.execute(
                     """
-                    INSERT OR IGNORE INTO users (id, username, password_hash, created_at)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO users (
+                        id, username, password_hash, created_at, is_admin, is_active
+                    )
+                    VALUES (?, ?, ?, ?, 1, 1)
+                    ON CONFLICT(username) DO UPDATE SET
+                        password_hash = excluded.password_hash,
+                        is_admin = 1,
+                        is_active = 1
                     """,
-                    (str(uuid.uuid4()), username, pwd_context.hash(password), utcnow()),
+                    (
+                        str(uuid.uuid4()),
+                        self.initial_admin_username,
+                        pwd_context.hash(self.initial_admin_password),
+                        utcnow(),
+                    ),
                 )
+            connection.execute("UPDATE users SET is_admin = 1 WHERE username = 'admin'")
             connection.commit()
+
+    def _ensure_user_columns(self, connection: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
+        if "is_admin" not in columns:
+            connection.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+        if "is_active" not in columns:
+            connection.execute("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+        if "balance_credits" not in columns:
+            connection.execute("ALTER TABLE users ADD COLUMN balance_credits REAL NOT NULL DEFAULT 0")
+
+    def _ensure_job_columns(self, connection: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "accuracy_mode" not in columns:
+            connection.execute("ALTER TABLE jobs ADD COLUMN accuracy_mode TEXT NOT NULL DEFAULT 'standard'")
+        if "title" not in columns:
+            connection.execute("ALTER TABLE jobs ADD COLUMN title TEXT")
+        if "estimated_cost" not in columns:
+            connection.execute("ALTER TABLE jobs ADD COLUMN estimated_cost REAL NOT NULL DEFAULT 0")
+        if "final_cost" not in columns:
+            connection.execute("ALTER TABLE jobs ADD COLUMN final_cost REAL")
+        if "billing_status" not in columns:
+            connection.execute("ALTER TABLE jobs ADD COLUMN billing_status TEXT NOT NULL DEFAULT 'none'")
 
     def get_user_by_username(self, username: str) -> dict[str, Any] | None:
         with self._connect() as connection:
@@ -121,20 +207,188 @@ class Database:
         user = self.get_user_by_username(username)
         if not user:
             return None
+        if not user.get("is_active", 1):
+            return None
         return user if pwd_context.verify(password, user["password_hash"]) else None
 
-    def create_job(self, user_id: str, original_filenames: list[str]) -> str:
-        job_id = uuid.uuid4().hex
+    def list_users(self) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, username, created_at, is_admin, is_active, balance_credits
+                FROM users
+                ORDER BY is_admin DESC, username ASC
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        is_admin: bool = False,
+        initial_credits: float = 0.0,
+    ) -> str:
+        user_id = uuid.uuid4().hex
         now = utcnow()
         with self._connect() as connection:
             connection.execute(
                 """
-                INSERT INTO jobs (
-                    id, user_id, status, created_at, updated_at, original_filenames
-                ) VALUES (?, ?, 'queued', ?, ?, ?)
+                INSERT INTO users (
+                    id, username, password_hash, created_at, is_admin, is_active, balance_credits
+                )
+                VALUES (?, ?, ?, ?, ?, 1, ?)
                 """,
-                (job_id, user_id, now, now, json.dumps(original_filenames, ensure_ascii=False)),
+                (user_id, username, pwd_context.hash(password), now, 1 if is_admin else 0, initial_credits),
             )
+            if initial_credits:
+                connection.execute(
+                    """
+                    INSERT INTO credit_transactions (
+                        id, user_id, job_id, amount, balance_after, transaction_type, note, created_at
+                    )
+                    VALUES (?, ?, NULL, ?, ?, 'grant', ?, ?)
+                    """,
+                    (uuid.uuid4().hex, user_id, initial_credits, initial_credits, "Initial credits", now),
+                )
+            connection.commit()
+        return user_id
+
+    def update_user_password(self, user_id: str, password: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (pwd_context.hash(password), user_id),
+            )
+            connection.commit()
+        return cursor.rowcount > 0
+
+    def set_user_active(self, user_id: str, is_active: bool) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE users SET is_active = ? WHERE id = ?",
+                (1 if is_active else 0, user_id),
+            )
+            if not is_active:
+                connection.execute("DELETE FROM active_sessions WHERE user_id = ?", (user_id,))
+            connection.commit()
+        return cursor.rowcount > 0
+
+    def add_user_credits(self, user_id: str, amount: float, note: str = "Admin recharge") -> float | None:
+        if amount <= 0:
+            raise ValueError("Amount must be positive.")
+        now = utcnow()
+        with self._connect() as connection:
+            row = connection.execute("SELECT balance_credits FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not row:
+                return None
+            balance = float(row["balance_credits"]) + amount
+            connection.execute("UPDATE users SET balance_credits = ? WHERE id = ?", (balance, user_id))
+            connection.execute(
+                """
+                INSERT INTO credit_transactions (
+                    id, user_id, job_id, amount, balance_after, transaction_type, note, created_at
+                )
+                VALUES (?, ?, NULL, ?, ?, 'recharge', ?, ?)
+                """,
+                (uuid.uuid4().hex, user_id, amount, balance, note, now),
+            )
+            connection.commit()
+        return balance
+
+    def list_credit_transactions(self, user_id: str, limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM credit_transactions
+                WHERE user_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_all_credit_transactions(self, limit: int = 80) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    credit_transactions.*,
+                    users.username AS username
+                FROM credit_transactions
+                LEFT JOIN users ON users.id = credit_transactions.user_id
+                ORDER BY credit_transactions.created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_job(
+        self,
+        user_id: str,
+        original_filenames: list[str],
+        accuracy_mode: str = "standard",
+        estimated_cost: float = 0.0,
+        title: str | None = None,
+    ) -> str:
+        job_id = uuid.uuid4().hex
+        now = utcnow()
+        mode = accuracy_mode if accuracy_mode in {"standard", "high"} else "standard"
+        with self._connect() as connection:
+            billing_status = "charged" if estimated_cost > 0 else "none"
+            if estimated_cost > 0:
+                user = connection.execute("SELECT balance_credits FROM users WHERE id = ?", (user_id,)).fetchone()
+                if not user:
+                    raise ValueError("User not found.")
+                balance = float(user["balance_credits"])
+                if balance + 1e-9 < estimated_cost:
+                    raise ValueError("Insufficient credits.")
+                balance_after = balance - estimated_cost
+                connection.execute(
+                    "UPDATE users SET balance_credits = ? WHERE id = ?",
+                    (balance_after, user_id),
+                )
+            else:
+                balance_after = 0.0
+            connection.execute(
+                """
+                INSERT INTO jobs (
+                    id, user_id, status, created_at, updated_at, original_filenames, accuracy_mode,
+                    title, estimated_cost, final_cost, billing_status
+                ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    job_id,
+                    user_id,
+                    now,
+                    now,
+                    json.dumps(original_filenames, ensure_ascii=False),
+                    mode,
+                    title,
+                    estimated_cost,
+                    billing_status,
+                ),
+            )
+            if estimated_cost > 0:
+                connection.execute(
+                    """
+                    INSERT INTO credit_transactions (
+                        id, user_id, job_id, amount, balance_after, transaction_type, note, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'charge', ?, ?)
+                    """,
+                    (
+                        uuid.uuid4().hex,
+                        user_id,
+                        job_id,
+                        -estimated_cost,
+                        balance_after,
+                        "Task charge",
+                        now,
+                    ),
+                )
             connection.execute(
                 """
                 INSERT INTO job_events (id, job_id, event_type, message, created_at)
@@ -155,6 +409,18 @@ class Database:
                 (uuid.uuid4().hex, job_id, stored_name, original_name, utcnow()),
             )
             connection.commit()
+
+    def list_job_files(self, job_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM job_files
+                WHERE job_id = ?
+                ORDER BY stored_name ASC
+                """,
+                (job_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
@@ -244,6 +510,8 @@ class Database:
         pdf_path: str | None,
         raw_output_path: str | None,
         log_path: str | None,
+        final_cost: float | None = None,
+        title: str | None = None,
     ) -> None:
         now = utcnow()
         event_message = {
@@ -252,15 +520,91 @@ class Database:
             "timed_out": "Job timed out.",
         }.get(status, f"Job {status}.")
         with self._connect() as connection:
+            job = connection.execute(
+                "SELECT user_id, estimated_cost, billing_status FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
             connection.execute(
                 """
                 UPDATE jobs
                 SET status = ?, updated_at = ?, finished_at = ?, result_summary = ?, error_message = ?,
-                    pdf_path = ?, raw_output_path = ?, log_path = ?
+                    pdf_path = ?, raw_output_path = ?, log_path = ?,
+                    title = COALESCE(?, title)
                 WHERE id = ?
                 """,
-                (status, now, now, summary, error_message, pdf_path, raw_output_path, log_path, job_id),
+                (status, now, now, summary, error_message, pdf_path, raw_output_path, log_path, title, job_id),
             )
+            if job and status in {"failed", "timed_out"} and job["billing_status"] == "charged":
+                refund_amount = float(job["estimated_cost"])
+                user = connection.execute(
+                    "SELECT balance_credits FROM users WHERE id = ?",
+                    (job["user_id"],),
+                ).fetchone()
+                if user and refund_amount > 0:
+                    balance_after = float(user["balance_credits"]) + refund_amount
+                    connection.execute(
+                        "UPDATE users SET balance_credits = ? WHERE id = ?",
+                        (balance_after, job["user_id"]),
+                    )
+                    connection.execute(
+                        "UPDATE jobs SET billing_status = 'refunded', final_cost = 0 WHERE id = ?",
+                        (job_id,),
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO credit_transactions (
+                            id, user_id, job_id, amount, balance_after, transaction_type, note, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, 'refund', ?, ?)
+                        """,
+                        (
+                            uuid.uuid4().hex,
+                            job["user_id"],
+                            job_id,
+                            refund_amount,
+                            balance_after,
+                            "Task failed refund",
+                            now,
+                        ),
+                    )
+            elif job and status == "succeeded" and job["billing_status"] == "charged":
+                estimated_cost = float(job["estimated_cost"])
+                settled_cost = max(0.0, float(final_cost if final_cost is not None else estimated_cost))
+                delta = round(settled_cost - estimated_cost, 2)
+                if abs(delta) > 1e-9:
+                    user = connection.execute(
+                        "SELECT balance_credits FROM users WHERE id = ?",
+                        (job["user_id"],),
+                    ).fetchone()
+                    if user:
+                        amount = -delta
+                        balance_after = float(user["balance_credits"]) + amount
+                        connection.execute(
+                            "UPDATE users SET balance_credits = ? WHERE id = ?",
+                            (balance_after, job["user_id"]),
+                        )
+                        connection.execute(
+                            """
+                            INSERT INTO credit_transactions (
+                                id, user_id, job_id, amount, balance_after, transaction_type, note, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                uuid.uuid4().hex,
+                                job["user_id"],
+                                job_id,
+                                amount,
+                                balance_after,
+                                "charge" if amount < 0 else "refund",
+                                "Task final settlement",
+                                now,
+                            ),
+                        )
+                connection.execute(
+                    "UPDATE jobs SET billing_status = 'settled', final_cost = ? WHERE id = ?",
+                    (settled_cost, job_id),
+                )
             connection.execute(
                 """
                 INSERT INTO job_events (id, job_id, event_type, message, created_at)

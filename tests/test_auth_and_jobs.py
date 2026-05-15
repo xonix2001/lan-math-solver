@@ -20,9 +20,89 @@ def test_login_required_for_jobs(app):
     assert response.headers["location"] == "/login"
 
 
+def test_http_requests_redirect_to_https_when_forced(temp_paths):
+    app = main_module.create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "test-secret",
+            "DATABASE_PATH": temp_paths["db_path"],
+            "DATA_DIR": temp_paths["data_dir"],
+            "TEMPLATES_DIR": temp_paths["templates_dir"],
+            "STATIC_DIR": temp_paths["static_dir"],
+            "CODEX_ENABLED": False,
+            "PUBLIC_HTTPS": True,
+            "FORCE_HTTPS_REDIRECT": True,
+        }
+    )
+    client = TestClient(app)
+
+    response = client.get(
+        "/login?next=%2Fjobs",
+        headers={"host": "math.modelgate.website", "x-forwarded-proto": "http"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 308
+    assert response.headers["location"] == "https://math.modelgate.website/login?next=%2Fjobs"
+
+
+def test_https_forwarded_requests_are_served_normally_when_forced(temp_paths):
+    app = main_module.create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "test-secret",
+            "DATABASE_PATH": temp_paths["db_path"],
+            "DATA_DIR": temp_paths["data_dir"],
+            "TEMPLATES_DIR": temp_paths["templates_dir"],
+            "STATIC_DIR": temp_paths["static_dir"],
+            "CODEX_ENABLED": False,
+            "PUBLIC_HTTPS": True,
+            "FORCE_HTTPS_REDIRECT": True,
+        }
+    )
+    client = TestClient(app)
+
+    response = client.get("/login", headers={"host": "math.modelgate.website", "x-forwarded-proto": "https"})
+
+    assert response.status_code == 200
+
+
+def test_cf_visitor_http_takes_precedence_over_forwarded_https(temp_paths):
+    app = main_module.create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "test-secret",
+            "DATABASE_PATH": temp_paths["db_path"],
+            "DATA_DIR": temp_paths["data_dir"],
+            "TEMPLATES_DIR": temp_paths["templates_dir"],
+            "STATIC_DIR": temp_paths["static_dir"],
+            "CODEX_ENABLED": False,
+            "PUBLIC_HTTPS": True,
+            "FORCE_HTTPS_REDIRECT": True,
+        }
+    )
+    client = TestClient(app)
+
+    response = client.get(
+        "/login",
+        headers={
+            "host": "math.modelgate.website",
+            "x-forwarded-proto": "https",
+            "cf-visitor": '{"scheme":"http"}',
+        },
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 308
+    assert response.headers["location"] == "https://math.modelgate.website/login"
+
+
 def test_login_success_and_job_creation(app):
     client = TestClient(app)
     login(client)
+    user_id = app.state.db.get_user_by_username("admin")["id"]
+    app.state.db.add_user_credits(user_id, 5)
+    starting_balance = app.state.db.get_user_by_id(user_id)["balance_credits"]
 
     response = client.post(
         "/jobs",
@@ -34,6 +114,179 @@ def test_login_success_and_job_creation(app):
     assert payload["status"] == "queued"
     assert payload["queue_position"] == 1
     assert payload["job_id"]
+    assert payload["title"] == payload["job_id"]
+    assert payload["estimated_cost"] == 1.0
+    assert payload["balance_credits"] == starting_balance - 1
+
+
+def test_register_creates_user_and_logs_in(app):
+    client = TestClient(app)
+
+    response = client.post(
+        "/register",
+        data={"username": "new-user", "password": "secret1"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/jobs"
+    assert app.state.db.get_user_by_username("new-user") is not None
+
+
+def test_job_creation_requires_sufficient_credits(app):
+    client = TestClient(app)
+    login(client, "teacher2", "teacher2-pass")
+    user_id = app.state.db.get_user_by_username("teacher2")["id"]
+    with app.state.db._connect() as connection:
+        connection.execute("UPDATE users SET balance_credits = 0 WHERE id = ?", (user_id,))
+        connection.commit()
+
+    response = client.post(
+        "/jobs",
+        files=[("files", ("problem.png", BytesIO(b"fake-image"), "image/png"))],
+    )
+
+    assert response.status_code == 402
+    assert response.json()["detail"] == "Insufficient credits."
+
+
+def test_admin_can_recharge_user(app):
+    client = TestClient(app)
+    login(client)
+    user_id = app.state.db.get_user_by_username("teacher2")["id"]
+    starting_balance = app.state.db.get_user_by_id(user_id)["balance_credits"]
+
+    response = client.post(
+        f"/admin/users/{user_id}/recharge",
+        json={"amount": 8, "note": "test recharge"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["balance_credits"] == starting_balance + 8
+    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance + 8
+
+    ledger = client.get("/admin/credits")
+    assert ledger.status_code == 200
+    assert any(item["username"] == "teacher2" and item["amount"] == 8 for item in ledger.json())
+
+
+def test_failed_job_refunds_credits(app):
+    client = TestClient(app)
+    login(client)
+    user_id = app.state.db.get_user_by_username("admin")["id"]
+    app.state.db.add_user_credits(user_id, 5)
+    starting_balance = app.state.db.get_user_by_id(user_id)["balance_credits"]
+
+    create = client.post(
+        "/jobs",
+        files=[("files", ("problem.png", BytesIO(b"fake-image"), "image/png"))],
+    )
+    job_id = create.json()["job_id"]
+    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance - 1
+
+    app.state.db.update_job_result(job_id, "failed", None, "failed", None, None, None)
+
+    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance
+    detail = client.get(f"/jobs/{job_id}").json()
+    assert detail["job"]["billing_status"] == "refunded"
+
+    credits = client.get("/api/credits")
+    assert credits.status_code == 200
+    transaction_types = [item["transaction_type"] for item in credits.json()]
+    assert "charge" in transaction_types
+    assert "refund" in transaction_types
+
+
+def test_successful_job_settles_to_final_cost(app):
+    client = TestClient(app)
+    login(client)
+    user_id = app.state.db.get_user_by_username("admin")["id"]
+    starting_balance = app.state.db.get_user_by_id(user_id)["balance_credits"]
+
+    create = client.post(
+        "/jobs",
+        files=[("files", ("paper.pdf", BytesIO(b"%PDF-1.4\n%fake"), "application/pdf"))],
+    )
+    job_id = create.json()["job_id"]
+    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance - 1
+
+    app.state.db.update_job_result(job_id, "succeeded", "done", None, "answer.pdf", None, None, final_cost=21)
+
+    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance - 21
+    detail = client.get(f"/jobs/{job_id}").json()
+    assert detail["job"]["billing_status"] == "settled"
+    assert detail["job"]["final_cost"] == 21
+
+
+def test_successful_job_keeps_hash_title(app):
+    client = TestClient(app)
+    login(client)
+
+    create = client.post(
+        "/jobs",
+        files=[("files", ("upload.png", BytesIO(b"fake-image"), "image/png"))],
+    )
+    job_id = create.json()["job_id"]
+    app.state.db.update_job_result(
+        job_id,
+        "succeeded",
+        "done",
+        None,
+        "answer.pdf",
+        None,
+        None,
+        final_cost=1,
+    )
+
+    detail = client.get(f"/jobs/{job_id}").json()
+    assert detail["job"]["title"] == job_id
+
+
+def test_high_accuracy_mode_is_stored(app):
+    client = TestClient(app)
+    login(client)
+
+    response = client.post(
+        "/jobs",
+        data={"accuracy_mode": "high"},
+        files=[("files", ("problem.png", BytesIO(b"fake-image"), "image/png"))],
+    )
+
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    detail = client.get(f"/jobs/{job_id}").json()
+    assert detail["job"]["accuracy_mode"] == "high"
+
+
+def test_pdf_upload_is_accepted(app):
+    client = TestClient(app)
+    login(client)
+
+    response = client.post(
+        "/jobs",
+        files=[("files", ("problem.pdf", BytesIO(b"%PDF-1.4\n%fake"), "application/pdf"))],
+    )
+
+    assert response.status_code == 200
+    assert response.json()["estimated_cost"] == 1.0
+    job_id = response.json()["job_id"]
+    detail = client.get(f"/jobs/{job_id}").json()
+    assert detail["files"][0]["stored_name"] == "01.pdf"
+    assert detail["files"][0]["original_name"] == "problem.pdf"
+
+
+def test_high_accuracy_deposit_uses_file_count(app):
+    client = TestClient(app)
+    login(client)
+
+    response = client.post(
+        "/jobs",
+        data={"accuracy_mode": "high"},
+        files=[("files", ("paper.pdf", BytesIO(b"%PDF-1.4\n%fake"), "application/pdf"))],
+    )
+
+    assert response.status_code == 200
+    assert response.json()["estimated_cost"] == 3.0
 
 
 def test_jobs_page_contains_readable_chinese_text(app):
@@ -45,6 +298,10 @@ def test_jobs_page_contains_readable_chinese_text(app):
     assert response.status_code == 200
     assert "form" in response.text
     assert "job-detail" in response.text
+    assert "bottom-nav" in response.text
+    assert "mobile-job-list" in response.text
+    assert "图片 / PDF" in response.text
+    assert "历史/结果" in response.text
 
 
 def test_reject_more_than_five_files(app):
@@ -106,6 +363,49 @@ def test_job_detail_contains_progress_feedback(app):
     payload = response.json()
     assert payload["progress"]["current_step"] == "正在整理上传截图。"
     assert payload["progress"]["percent"] >= 20
+
+
+def test_job_detail_includes_uploaded_files_and_preview_endpoint(app):
+    client = TestClient(app)
+    login(client, "admin", "admin-pass")
+    create = client.post(
+        "/jobs",
+        files=[("files", ("problem.jpg", BytesIO(b"fake-image"), "image/jpeg"))],
+    )
+    job_id = create.json()["job_id"]
+
+    detail = client.get(f"/jobs/{job_id}")
+    assert detail.status_code == 200
+    files = detail.json()["files"]
+    assert files[0]["stored_name"] == "01.jpg"
+    assert files[0]["original_name"] == "problem.jpg"
+
+    preview = client.get(files[0]["preview_url"])
+    assert preview.status_code == 200
+    assert preview.content == b"fake-image"
+
+
+def test_failed_job_can_be_retried_with_original_uploads(app):
+    client = TestClient(app)
+    login(client, "admin", "admin-pass")
+    create = client.post(
+        "/jobs",
+        data={"accuracy_mode": "high"},
+        files=[("files", ("problem.png", BytesIO(b"fake-image"), "image/png"))],
+    )
+    job_id = create.json()["job_id"]
+    app.state.db.update_job_result(job_id, "failed", None, "failed", None, None, None)
+
+    retry = client.post(f"/jobs/{job_id}/retry")
+
+    assert retry.status_code == 200
+    new_job_id = retry.json()["job_id"]
+    assert new_job_id != job_id
+    new_detail = client.get(f"/jobs/{new_job_id}").json()
+    assert new_detail["job"]["status"] == "queued"
+    assert new_detail["job"]["accuracy_mode"] == "high"
+    assert new_detail["files"][0]["stored_name"] == "01.png"
+    assert client.get(new_detail["files"][0]["preview_url"]).content == b"fake-image"
 
 
 def test_job_detail_includes_recent_streamed_events(app):
@@ -330,6 +630,16 @@ def test_non_admin_cannot_access_monitor(app):
     assert response.status_code == 403
 
 
+def test_admin_page_available_to_admin(app):
+    client = TestClient(app)
+    login(client, "admin", "admin-pass")
+
+    response = client.get("/admin")
+
+    assert response.status_code == 200
+    assert "管理后台" in response.text
+
+
 def test_admin_can_update_model_settings(app):
     client = TestClient(app)
     login(client, "admin", "admin-pass")
@@ -345,3 +655,49 @@ def test_admin_can_update_model_settings(app):
     assert payload["codex_reasoning_effort"] == "medium"
     assert app.state.admin_settings.get()["codex_model"] == "gpt-5.5"
     assert app.state.admin_settings.get()["codex_reasoning_effort"] == "medium"
+
+
+def test_admin_can_create_disable_enable_and_reset_user(app):
+    client = TestClient(app)
+    login(client, "admin", "admin-pass")
+
+    create = client.post(
+        "/admin/users",
+        json={"username": "teacher4", "password": "teacher4-pass", "is_admin": False},
+    )
+    assert create.status_code == 200
+    user_id = create.json()["id"]
+
+    client.cookies.clear()
+    login(client, "teacher4", "teacher4-pass")
+
+    client.cookies.clear()
+    login(client, "admin", "admin-pass")
+    disable = client.post(f"/admin/users/{user_id}/disable")
+    assert disable.status_code == 200
+
+    client.cookies.clear()
+    response = client.post(
+        "/login",
+        data={"username": "teacher4", "password": "teacher4-pass"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 401
+
+    client.cookies.clear()
+    login(client, "admin", "admin-pass")
+    assert client.post(f"/admin/users/{user_id}/enable").status_code == 200
+    assert client.post(f"/admin/users/{user_id}/password", json={"password": "new-pass-123"}).status_code == 200
+
+    client.cookies.clear()
+    login(client, "teacher4", "new-pass-123")
+
+
+def test_admin_cannot_disable_self(app):
+    client = TestClient(app)
+    login(client, "admin", "admin-pass")
+    admin = app.state.db.get_user_by_username("admin")
+
+    response = client.post(f"/admin/users/{admin['id']}/disable")
+
+    assert response.status_code == 400

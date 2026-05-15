@@ -4,12 +4,12 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>登录 | LAN Math Solver</title>
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="icon" href="/static/favicon.svg?v=favicon-20260513" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css?v=billing-20260513">
 </head>
 <body>
   <main class="auth">
     <h1>LAN Math Solver</h1>
-    <p class="subtle">上传题目截图，完成后预览或下载 PDF。</p>
     {% if error %}
     <div class="alert">{{ error }}</div>
     {% endif %}
@@ -24,6 +24,7 @@
       </label>
       <button class="btn" type="submit">进入系统</button>
     </form>
+    <p class="auth-link"><a href="/register">注册新账号</a></p>
   </main>
 </body>
 </html>

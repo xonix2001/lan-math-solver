@@ -2,6 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+pytest.importorskip("tkinter")
+
 import gui
 
 
@@ -104,6 +108,22 @@ def test_build_controller_uses_lan_bind_address(monkeypatch):
     assert captured["data_dir"] == Path("C:/project/data")
 
 
+def test_build_controller_respects_port_environment_override(monkeypatch):
+    captured = {}
+
+    class FakeController:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setenv("PORT", "8090")
+    monkeypatch.setattr(gui, "WebsiteController", FakeController)
+
+    controller = gui.build_controller(Path("C:/project"))
+
+    assert isinstance(controller, FakeController)
+    assert captured["port"] == 8090
+
+
 def test_build_tailscale_controller_uses_project_data_dir(monkeypatch):
     captured = {}
 
@@ -121,6 +141,12 @@ def test_build_tailscale_controller_uses_project_data_dir(monkeypatch):
 
 def test_local_access_url_uses_loopback_for_gui_calls():
     assert gui.local_access_url() == "http://127.0.0.1:8080"
+
+
+def test_local_access_url_respects_port_environment_override(monkeypatch):
+    monkeypatch.setenv("PORT", "8090")
+
+    assert gui.local_access_url() == "http://127.0.0.1:8090"
 
 
 def test_admin_api_client_login_success_sets_logged_in_state():
