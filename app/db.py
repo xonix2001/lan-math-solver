@@ -337,21 +337,12 @@ class Database:
         now = utcnow()
         mode = accuracy_mode if accuracy_mode in {"standard", "high"} else "standard"
         with self._connect() as connection:
-            billing_status = "charged" if estimated_cost > 0 else "none"
-            if estimated_cost > 0:
-                user = connection.execute("SELECT balance_credits FROM users WHERE id = ?", (user_id,)).fetchone()
-                if not user:
-                    raise ValueError("User not found.")
-                balance = float(user["balance_credits"])
-                if balance + 1e-9 < estimated_cost:
-                    raise ValueError("Insufficient credits.")
-                balance_after = balance - estimated_cost
-                connection.execute(
-                    "UPDATE users SET balance_credits = ? WHERE id = ?",
-                    (balance_after, user_id),
-                )
-            else:
-                balance_after = 0.0
+            user = connection.execute("SELECT balance_credits FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not user:
+                raise ValueError("User not found.")
+            balance = float(user["balance_credits"])
+            if balance <= 0:
+                raise ValueError("Positive credits are required to submit tasks.")
             connection.execute(
                 """
                 INSERT INTO jobs (
@@ -367,28 +358,10 @@ class Database:
                     json.dumps(original_filenames, ensure_ascii=False),
                     mode,
                     title,
-                    estimated_cost,
-                    billing_status,
+                    0.0,
+                    "pending",
                 ),
             )
-            if estimated_cost > 0:
-                connection.execute(
-                    """
-                    INSERT INTO credit_transactions (
-                        id, user_id, job_id, amount, balance_after, transaction_type, note, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, 'charge', ?, ?)
-                    """,
-                    (
-                        uuid.uuid4().hex,
-                        user_id,
-                        job_id,
-                        -estimated_cost,
-                        balance_after,
-                        "Task charge",
-                        now,
-                    ),
-                )
             connection.execute(
                 """
                 INSERT INTO job_events (id, job_id, event_type, message, created_at)
@@ -510,7 +483,6 @@ class Database:
         pdf_path: str | None,
         raw_output_path: str | None,
         log_path: str | None,
-        final_cost: float | None = None,
         title: str | None = None,
     ) -> None:
         now = utcnow()
@@ -529,82 +501,19 @@ class Database:
                 UPDATE jobs
                 SET status = ?, updated_at = ?, finished_at = ?, result_summary = ?, error_message = ?,
                     pdf_path = ?, raw_output_path = ?, log_path = ?,
-                    title = COALESCE(?, title)
+                    title = COALESCE(?, title),
+                    billing_status = CASE
+                        WHEN ? IN ('failed', 'timed_out') THEN 'waived'
+                        ELSE billing_status
+                    END,
+                    final_cost = CASE
+                        WHEN ? IN ('failed', 'timed_out') THEN 0
+                        ELSE final_cost
+                    END
                 WHERE id = ?
                 """,
-                (status, now, now, summary, error_message, pdf_path, raw_output_path, log_path, title, job_id),
+                (status, now, now, summary, error_message, pdf_path, raw_output_path, log_path, title, status, status, job_id),
             )
-            if job and status in {"failed", "timed_out"} and job["billing_status"] == "charged":
-                refund_amount = float(job["estimated_cost"])
-                user = connection.execute(
-                    "SELECT balance_credits FROM users WHERE id = ?",
-                    (job["user_id"],),
-                ).fetchone()
-                if user and refund_amount > 0:
-                    balance_after = float(user["balance_credits"]) + refund_amount
-                    connection.execute(
-                        "UPDATE users SET balance_credits = ? WHERE id = ?",
-                        (balance_after, job["user_id"]),
-                    )
-                    connection.execute(
-                        "UPDATE jobs SET billing_status = 'refunded', final_cost = 0 WHERE id = ?",
-                        (job_id,),
-                    )
-                    connection.execute(
-                        """
-                        INSERT INTO credit_transactions (
-                            id, user_id, job_id, amount, balance_after, transaction_type, note, created_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, 'refund', ?, ?)
-                        """,
-                        (
-                            uuid.uuid4().hex,
-                            job["user_id"],
-                            job_id,
-                            refund_amount,
-                            balance_after,
-                            "Task failed refund",
-                            now,
-                        ),
-                    )
-            elif job and status == "succeeded" and job["billing_status"] == "charged":
-                estimated_cost = float(job["estimated_cost"])
-                settled_cost = max(0.0, float(final_cost if final_cost is not None else estimated_cost))
-                delta = round(settled_cost - estimated_cost, 2)
-                if abs(delta) > 1e-9:
-                    user = connection.execute(
-                        "SELECT balance_credits FROM users WHERE id = ?",
-                        (job["user_id"],),
-                    ).fetchone()
-                    if user:
-                        amount = -delta
-                        balance_after = float(user["balance_credits"]) + amount
-                        connection.execute(
-                            "UPDATE users SET balance_credits = ? WHERE id = ?",
-                            (balance_after, job["user_id"]),
-                        )
-                        connection.execute(
-                            """
-                            INSERT INTO credit_transactions (
-                                id, user_id, job_id, amount, balance_after, transaction_type, note, created_at
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                uuid.uuid4().hex,
-                                job["user_id"],
-                                job_id,
-                                amount,
-                                balance_after,
-                                "charge" if amount < 0 else "refund",
-                                "Task final settlement",
-                                now,
-                            ),
-                        )
-                connection.execute(
-                    "UPDATE jobs SET billing_status = 'settled', final_cost = ? WHERE id = ?",
-                    (settled_cost, job_id),
-                )
             connection.execute(
                 """
                 INSERT INTO job_events (id, job_id, event_type, message, created_at)
@@ -615,6 +524,62 @@ class Database:
                     job_id,
                     status,
                     event_message,
+                    now,
+                ),
+            )
+            connection.commit()
+
+    def settle_job_billing(self, job_id: str, final_cost: float) -> None:
+        now = utcnow()
+        settled_cost = max(0.0, round(float(final_cost), 2))
+        with self._connect() as connection:
+            job = connection.execute(
+                """
+                SELECT id, user_id, status, billing_status, final_cost
+                FROM jobs
+                WHERE id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+            if not job:
+                raise ValueError("Job not found.")
+            if job["status"] != "succeeded":
+                raise ValueError("Only succeeded jobs can be settled.")
+            if job["billing_status"] == "settled":
+                return
+            user = connection.execute(
+                "SELECT balance_credits FROM users WHERE id = ?",
+                (job["user_id"],),
+            ).fetchone()
+            if not user:
+                raise ValueError("User not found.")
+            balance_after = float(user["balance_credits"]) - settled_cost
+            connection.execute(
+                "UPDATE users SET balance_credits = ? WHERE id = ?",
+                (balance_after, job["user_id"]),
+            )
+            connection.execute(
+                """
+                UPDATE jobs
+                SET billing_status = 'settled', final_cost = ?
+                WHERE id = ?
+                """,
+                (settled_cost, job_id),
+            )
+            connection.execute(
+                """
+                INSERT INTO credit_transactions (
+                    id, user_id, job_id, amount, balance_after, transaction_type, note, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'charge', ?, ?)
+                """,
+                (
+                    uuid.uuid4().hex,
+                    job["user_id"],
+                    job_id,
+                    -settled_cost,
+                    balance_after,
+                    "Task final settlement by problem count",
                     now,
                 ),
             )

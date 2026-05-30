@@ -17,7 +17,7 @@ class Settings:
             "ADMIN_SETTINGS_PATH": data_dir / "admin_settings.json",
             "TEMPLATES_DIR": base_dir / "app" / "templates",
             "STATIC_DIR": base_dir / "app" / "static",
-            "MAX_FILES_PER_JOB": 5,
+            "MAX_FILES_PER_JOB": 10,
             "MAX_FILE_SIZE_BYTES": 10 * 1024 * 1024,
             "ALLOWED_EXTENSIONS": {".png", ".jpg", ".jpeg", ".webp", ".pdf"},
             "WORKER_SLOTS": 3,

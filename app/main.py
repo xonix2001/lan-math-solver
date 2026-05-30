@@ -455,6 +455,7 @@ async def run_job(app: FastAPI, job_id: str) -> None:
     db: Database = app.state.db
     queue: QueueManager = app.state.queue
     worker: CodexWorker = app.state.worker
+    job = db.get_job(job_id)
     job_dir = queue.ensure_job_dirs(job_id)
     upload_dir = job_dir / "uploads"
     image_paths = sorted(path for path in upload_dir.iterdir() if path.is_file())
@@ -657,6 +658,15 @@ def create_app(overrides: dict | None = None) -> FastAPI:
             {"request": request, "jobs": jobs, "user": user},
         )
 
+    @app.get("/credits", response_class=HTMLResponse)
+    async def credits_page(request: Request, user=Depends(require_user)):
+        credits = app.state.db.list_credit_transactions(user["id"])
+        return templates.TemplateResponse(
+            request,
+            "credits.html",
+            {"request": request, "user": user, "credits": credits},
+        )
+
     @app.get("/api/jobs")
     async def list_jobs_api(user=Depends(require_user)):
         jobs = app.state.db.list_jobs_for_user(user["id"])
@@ -760,7 +770,7 @@ def create_app(overrides: dict | None = None) -> FastAPI:
     ):
         settings = app.state.settings
         if len(files) > settings.MAX_FILES_PER_JOB:
-            raise HTTPException(status_code=400, detail="At most 5 files are allowed per job.")
+            raise HTTPException(status_code=400, detail="At most 10 files are allowed per job.")
         if len(files) == 0:
             raise HTTPException(status_code=400, detail="At least one file is required.")
 
@@ -781,10 +791,10 @@ def create_app(overrides: dict | None = None) -> FastAPI:
                 user_id=user["id"],
                 original_filenames=[upload.filename or "upload" for upload, _ in validated],
                 accuracy_mode=mode,
-                estimated_cost=estimated_cost,
+                estimated_cost=0.0,
             )
         except ValueError as error:
-            if str(error) == "Insufficient credits.":
+            if str(error) == "Positive credits are required to submit tasks.":
                 raise HTTPException(status_code=402, detail=str(error)) from error
             raise
         job_dir = app.state.queue.ensure_job_dirs(job_id)
@@ -798,7 +808,7 @@ def create_app(overrides: dict | None = None) -> FastAPI:
             "job_id": job_id,
             "title": job_id,
             "status": "queued",
-            "estimated_cost": estimated_cost,
+            "estimated_cost": 0.0,
             "balance_credits": app.state.db.get_user_by_id(user["id"])["balance_credits"],
             "queue_position": app.state.db.queued_job_position(job_id),
         }
@@ -839,16 +849,15 @@ def create_app(overrides: dict | None = None) -> FastAPI:
         if not job:
             raise HTTPException(status_code=404, detail="Job not found.")
         files = app.state.db.list_job_files(job_id)
-        estimated_cost = float(job.get("estimated_cost") or 0)
         try:
             new_job_id = app.state.db.create_job(
                 user_id=user["id"],
                 original_filenames=[file["original_name"] for file in files],
                 accuracy_mode=job.get("accuracy_mode", "standard"),
-                estimated_cost=estimated_cost,
+                estimated_cost=0.0,
             )
         except ValueError as error:
-            if str(error) == "Insufficient credits.":
+            if str(error) == "Positive credits are required to submit tasks.":
                 raise HTTPException(status_code=402, detail=str(error)) from error
             raise
         old_upload_dir = app.state.queue.job_dir(job_id) / "uploads"

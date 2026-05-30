@@ -65,6 +65,7 @@ def test_https_forwarded_requests_are_served_normally_when_forced(temp_paths):
     response = client.get("/login", headers={"host": "math.modelgate.website", "x-forwarded-proto": "https"})
 
     assert response.status_code == 200
+    assert "AI Math Solver" in response.text
 
 
 def test_cf_visitor_http_takes_precedence_over_forwarded_https(temp_paths):
@@ -115,8 +116,8 @@ def test_login_success_and_job_creation(app):
     assert payload["queue_position"] == 1
     assert payload["job_id"]
     assert payload["title"] == payload["job_id"]
-    assert payload["estimated_cost"] == 1.0
-    assert payload["balance_credits"] == starting_balance - 1
+    assert payload["estimated_cost"] == 0.0
+    assert payload["balance_credits"] == starting_balance
 
 
 def test_register_creates_user_and_logs_in(app):
@@ -133,7 +134,7 @@ def test_register_creates_user_and_logs_in(app):
     assert app.state.db.get_user_by_username("new-user") is not None
 
 
-def test_job_creation_requires_sufficient_credits(app):
+def test_job_creation_requires_positive_credits(app):
     client = TestClient(app)
     login(client, "teacher2", "teacher2-pass")
     user_id = app.state.db.get_user_by_username("teacher2")["id"]
@@ -147,7 +148,24 @@ def test_job_creation_requires_sufficient_credits(app):
     )
 
     assert response.status_code == 402
-    assert response.json()["detail"] == "Insufficient credits."
+    assert response.json()["detail"] == "Positive credits are required to submit tasks."
+
+
+def test_negative_balance_cannot_create_job(app):
+    client = TestClient(app)
+    login(client, "teacher2", "teacher2-pass")
+    user_id = app.state.db.get_user_by_username("teacher2")["id"]
+    with app.state.db._connect() as connection:
+        connection.execute("UPDATE users SET balance_credits = -2 WHERE id = ?", (user_id,))
+        connection.commit()
+
+    response = client.post(
+        "/jobs",
+        files=[("files", ("problem.png", BytesIO(b"fake-image"), "image/png"))],
+    )
+
+    assert response.status_code == 402
+    assert response.json()["detail"] == "Positive credits are required to submit tasks."
 
 
 def test_admin_can_recharge_user(app):
@@ -170,7 +188,7 @@ def test_admin_can_recharge_user(app):
     assert any(item["username"] == "teacher2" and item["amount"] == 8 for item in ledger.json())
 
 
-def test_failed_job_refunds_credits(app):
+def test_failed_job_does_not_charge_credits(app):
     client = TestClient(app)
     login(client)
     user_id = app.state.db.get_user_by_username("admin")["id"]
@@ -182,19 +200,19 @@ def test_failed_job_refunds_credits(app):
         files=[("files", ("problem.png", BytesIO(b"fake-image"), "image/png"))],
     )
     job_id = create.json()["job_id"]
-    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance - 1
+    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance
 
     app.state.db.update_job_result(job_id, "failed", None, "failed", None, None, None)
 
     assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance
     detail = client.get(f"/jobs/{job_id}").json()
-    assert detail["job"]["billing_status"] == "refunded"
+    assert detail["job"]["billing_status"] == "waived"
+    assert detail["job"]["final_cost"] == 0
 
     credits = client.get("/api/credits")
     assert credits.status_code == 200
     transaction_types = [item["transaction_type"] for item in credits.json()]
-    assert "charge" in transaction_types
-    assert "refund" in transaction_types
+    assert "refund" not in transaction_types
 
 
 def test_successful_job_settles_to_final_cost(app):
@@ -208,9 +226,10 @@ def test_successful_job_settles_to_final_cost(app):
         files=[("files", ("paper.pdf", BytesIO(b"%PDF-1.4\n%fake"), "application/pdf"))],
     )
     job_id = create.json()["job_id"]
-    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance - 1
+    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance
 
-    app.state.db.update_job_result(job_id, "succeeded", "done", None, "answer.pdf", None, None, final_cost=21)
+    app.state.db.update_job_result(job_id, "succeeded", "done", None, "answer.pdf", None, None)
+    app.state.db.settle_job_billing(job_id, final_cost=21)
 
     assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance - 21
     detail = client.get(f"/jobs/{job_id}").json()
@@ -235,8 +254,8 @@ def test_successful_job_keeps_hash_title(app):
         "answer.pdf",
         None,
         None,
-        final_cost=1,
     )
+    app.state.db.settle_job_billing(job_id, final_cost=1)
 
     detail = client.get(f"/jobs/{job_id}").json()
     assert detail["job"]["title"] == job_id
@@ -268,14 +287,14 @@ def test_pdf_upload_is_accepted(app):
     )
 
     assert response.status_code == 200
-    assert response.json()["estimated_cost"] == 1.0
+    assert response.json()["estimated_cost"] == 0.0
     job_id = response.json()["job_id"]
     detail = client.get(f"/jobs/{job_id}").json()
     assert detail["files"][0]["stored_name"] == "01.pdf"
     assert detail["files"][0]["original_name"] == "problem.pdf"
 
 
-def test_high_accuracy_deposit_uses_file_count(app):
+def test_high_accuracy_creation_returns_zero_estimated_cost(app):
     client = TestClient(app)
     login(client)
 
@@ -286,7 +305,28 @@ def test_high_accuracy_deposit_uses_file_count(app):
     )
 
     assert response.status_code == 200
-    assert response.json()["estimated_cost"] == 3.0
+    assert response.json()["estimated_cost"] == 0.0
+
+
+def test_positive_balance_allows_submission_even_if_final_cost_will_exceed_balance(app):
+    client = TestClient(app)
+    login(client, "teacher2", "teacher2-pass")
+    user_id = app.state.db.get_user_by_username("teacher2")["id"]
+    with app.state.db._connect() as connection:
+        connection.execute("UPDATE users SET balance_credits = 1 WHERE id = ?", (user_id,))
+        connection.commit()
+
+    response = client.post(
+        "/jobs",
+        data={"accuracy_mode": "high"},
+        files=[("files", ("paper.pdf", BytesIO(b"%PDF-1.4\n%fake"), "application/pdf"))],
+    )
+
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    app.state.db.update_job_result(job_id, "succeeded", "done", None, "answer.pdf", None, None)
+    app.state.db.settle_job_billing(job_id, final_cost=6)
+    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == -5
 
 
 def test_jobs_page_contains_readable_chinese_text(app):
@@ -296,26 +336,75 @@ def test_jobs_page_contains_readable_chinese_text(app):
     response = client.get("/jobs")
 
     assert response.status_code == 200
-    assert "form" in response.text
-    assert "job-detail" in response.text
-    assert "bottom-nav" in response.text
-    assert "mobile-job-list" in response.text
-    assert "图片 / PDF" in response.text
-    assert "历史/结果" in response.text
+    assert "AI Math Solver" in response.text
+    assert "开始解题" in response.text
+    assert "快速解析" in response.text
+    assert "深度解析" in response.text
+    assert "拖拽题目图片或 PDF 到这里" in response.text
+    assert "粘贴截图" in response.text
+    assert "历史任务" in response.text
+    assert "刷新" in response.text
+    assert "balance-pill" in response.text
+    assert "type=\"module\" src=\"/static/app.js?v=frontend-20260530\"" in response.text
+    assert "试用示例题目" not in response.text
+    assert "请先上传题目" not in response.text
+    assert "上传后你会得到什么" not in response.text
+    assert "PDF 已生成" not in response.text
+    assert "试用示例题目" not in response.text
 
 
-def test_reject_more_than_five_files(app):
+def test_balance_pill_links_to_credits_page(app):
+    client = TestClient(app)
+    login(client)
+
+    response = client.get("/jobs")
+
+    assert response.status_code == 200
+    assert 'href="/credits"' in response.text
+
+
+def test_credits_page_shows_balance_and_transactions(app):
+    client = TestClient(app)
+    login(client)
+
+    response = client.get("/credits")
+
+    assert response.status_code == 200
+    assert "积分中心" in response.text
+    assert "当前余额" in response.text
+    assert "充值请联系管理员" in response.text
+
+def test_reject_more_than_ten_files(app):
     client = TestClient(app)
     login(client)
     files = [
         ("files", (f"problem-{index}.png", BytesIO(b"fake-image"), "image/png"))
-        for index in range(6)
+        for index in range(11)
     ]
 
     response = client.post("/jobs", files=files)
 
     assert response.status_code == 400
-    assert response.json()["detail"] == "At most 5 files are allowed per job."
+    assert response.json()["detail"] == "At most 10 files are allowed per job."
+
+
+def test_ten_files_are_saved_in_submission_order(app):
+    client = TestClient(app)
+    login(client)
+    files = [
+        ("files", (f"problem-{index}.png", BytesIO(f"fake-image-{index}".encode()), "image/png"))
+        for index in range(10)
+    ]
+
+    response = client.post("/jobs", files=files)
+
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    detail = client.get(f"/jobs/{job_id}")
+    assert detail.status_code == 200
+    stored_files = detail.json()["files"]
+    assert [item["stored_name"] for item in stored_files] == [f"{index:02d}.png" for index in range(1, 11)]
+    assert [item["original_name"] for item in stored_files] == [f"problem-{index}.png" for index in range(10)]
 
 
 def test_reject_unsupported_extension(app):
@@ -408,6 +497,26 @@ def test_failed_job_can_be_retried_with_original_uploads(app):
     assert client.get(new_detail["files"][0]["preview_url"]).content == b"fake-image"
 
 
+def test_retry_requires_positive_balance(app):
+    client = TestClient(app)
+    login(client, "admin", "admin-pass")
+    create = client.post(
+        "/jobs",
+        files=[("files", ("problem.png", BytesIO(b"fake-image"), "image/png"))],
+    )
+    job_id = create.json()["job_id"]
+    app.state.db.update_job_result(job_id, "failed", None, "failed", None, None, None)
+    user_id = app.state.db.get_user_by_username("admin")["id"]
+    with app.state.db._connect() as connection:
+        connection.execute("UPDATE users SET balance_credits = 0 WHERE id = ?", (user_id,))
+        connection.commit()
+
+    retry = client.post(f"/jobs/{job_id}/retry")
+
+    assert retry.status_code == 402
+    assert retry.json()["detail"] == "Positive credits are required to submit tasks."
+
+
 def test_job_detail_includes_recent_streamed_events(app):
     client = TestClient(app)
     login(client, "admin", "admin-pass")
@@ -444,6 +553,31 @@ def test_job_detail_collapses_duplicate_completion_events(app):
     assert response.status_code == 200
     messages = [event["message"] for event in response.json()["events"]]
     assert messages.count("PDF 已生成。") == 1
+
+
+def test_job_settlement_is_idempotent(app):
+    client = TestClient(app)
+    login(client)
+    user_id = app.state.db.get_user_by_username("admin")["id"]
+    app.state.db.add_user_credits(user_id, 10)
+    starting_balance = app.state.db.get_user_by_id(user_id)["balance_credits"]
+
+    create = client.post(
+        "/jobs",
+        files=[("files", ("problem.png", BytesIO(b"fake-image"), "image/png"))],
+    )
+    job_id = create.json()["job_id"]
+    app.state.db.update_job_result(job_id, "succeeded", "done", None, "answer.pdf", None, None)
+
+    app.state.db.settle_job_billing(job_id, final_cost=4)
+    app.state.db.settle_job_billing(job_id, final_cost=4)
+
+    assert app.state.db.get_user_by_id(user_id)["balance_credits"] == starting_balance - 4
+    detail = client.get(f"/jobs/{job_id}").json()
+    assert detail["job"]["billing_status"] == "settled"
+    credits = client.get("/api/credits").json()
+    task_charges = [item for item in credits if item["job_id"] == job_id and item["transaction_type"] == "charge"]
+    assert len(task_charges) == 1
 
 
 def test_job_detail_smooth_progress_and_timing_breakdown(app, monkeypatch):

@@ -1,9 +1,35 @@
-let selectedJobId = null;
-let currentView = "new";
-let lastDetailSignature = null;
+import {
+  MAX_FILES,
+  addFilesToQueue,
+  buildUploadFeedback,
+  buildSubmissionEntries,
+  clipboardItemsToFiles,
+  fileExtension,
+  getHistoryDetailMode,
+  getMobileJobCardActionMode,
+  IMAGE_EXTENSIONS,
+  getProgressNarrative,
+  isPdfFile,
+  moveQueueItem as moveQueueItems,
+  removeQueueItem as removeQueueItems,
+  reorderQueueItems,
+  resolveSelectedJobId,
+  shouldEmbedPdfPreview,
+} from "/static/jobs_core.mjs?v=frontend-20260530";
+
+const state = {
+  queuedFiles: [],
+  dragQueueId: null,
+  jobs: [],
+  selectedJobId: null,
+  currentView: "new",
+  lastDetailSignature: null,
+  pollTimer: null,
+  detailPreviewExpanded: false,
+};
 
 function escapeHtml(text) {
-  return String(text)
+  return String(text ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -11,137 +37,202 @@ function escapeHtml(text) {
     .replaceAll("'", "&#39;");
 }
 
-function statusLabel(status) {
-  const labels = {
-    queued: "排队中",
-    running: "运行中",
-    succeeded: "已完成",
-    failed: "失败",
-    timed_out: "超时",
-  };
-  return labels[status] || status;
-}
-
-function stageStateLabel(state, status) {
-  if (state === "done") return "已完成";
-  if (state === "active") {
-    if (status === "failed") return "失败时停在这里";
-    if (status === "timed_out") return "超时停在这里";
-    return "正在进行";
-  }
-  return "待完成";
-}
-
-function formatEventTime(value) {
+function formatTime(value) {
+  if (!value) return "";
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return value;
-  }
+  if (Number.isNaN(date.getTime())) return value;
   return date.toLocaleString("zh-CN", {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
-    second: "2-digit",
     hour12: false,
   });
 }
 
-function renderTimeline(timeline, jobStatus) {
-  if (!timeline || !timeline.length) {
-    return '<p class="subtle">暂无阶段信息。</p>';
+function modeLabel(mode) {
+  return mode === "high" ? "深度解析" : "快速解析";
+}
+
+function isMobileViewport() {
+  return window.matchMedia("(max-width: 720px)").matches;
+}
+
+function setUploadStatus(message, tone = "info") {
+  const element = document.getElementById("upload-status");
+  if (!element) return;
+  element.textContent = message || "";
+  element.dataset.state = message ? tone : "";
+}
+
+function updateBalance(balance) {
+  if (typeof balance !== "number" || Number.isNaN(balance)) return;
+  const pill = document.getElementById("balance-pill");
+  if (pill) {
+    pill.textContent = `${Math.round(balance)} ⚡`;
   }
-  return `
-    <div class="stage-list">
-      ${timeline
-        .map((stage) => {
-          const duration = stage.duration_label
-            ? `<span class="stage-duration">${escapeHtml(stage.duration_label)}</span>`
-            : "";
-          const hint = `<span class="stage-hint">${stageStateLabel(stage.state, jobStatus)}</span>`;
-          return `
-            <div class="stage-row stage-${stage.state}">
-              <div class="stage-marker" aria-hidden="true"></div>
-              <div class="stage-copy">
-                <div class="stage-titleline">
-                  <strong>${escapeHtml(stage.label)}</strong>
-                  ${duration}
-                </div>
-                ${hint}
+}
+
+function revokePreview(item) {
+  if (item?.previewUrl && item.previewUrl.startsWith("blob:")) {
+    URL.revokeObjectURL(item.previewUrl);
+  }
+}
+
+function resetQueue() {
+  state.queuedFiles.forEach(revokePreview);
+  state.queuedFiles = [];
+  renderUploadQueue();
+}
+
+function syncHistoryDetailVisibility() {
+  const detailCard = document.getElementById("job-detail-card");
+  if (!detailCard) return;
+  const hidden = getHistoryDetailMode({ isMobile: isMobileViewport() }) === "hidden";
+  detailCard.hidden = hidden;
+  detailCard.setAttribute("aria-hidden", String(hidden));
+}
+
+function setView(view) {
+  state.currentView = view;
+  document.querySelectorAll("[data-view-target]").forEach((button) => {
+    const active = button.dataset.viewTarget === view;
+    button.classList.toggle("tab-button-active", active);
+  });
+  const newTaskView = document.getElementById("new-task-view");
+  const historyView = document.getElementById("history-view");
+  const showNew = view === "new";
+  newTaskView?.classList.toggle("view-active", showNew);
+  historyView?.classList.toggle("view-active", !showNew);
+  if (newTaskView) {
+    newTaskView.hidden = !showNew;
+    newTaskView.setAttribute("aria-hidden", String(!showNew));
+  }
+  if (historyView) {
+    historyView.hidden = showNew;
+    historyView.setAttribute("aria-hidden", String(showNew));
+  }
+  if (view === "history" && !state.selectedJobId) {
+    const detail = document.getElementById("job-detail");
+    if (detail) detail.innerHTML = "";
+  }
+  if (view !== "history") {
+    state.detailPreviewExpanded = false;
+  }
+  syncHistoryDetailVisibility();
+}
+
+function previewActionLabel(item) {
+  return isPdfFile(item.file) ? "打开" : "预览";
+}
+
+function renderUploadQueue() {
+  const container = document.getElementById("upload-queue");
+  const count = document.getElementById("queue-count");
+  const submitButton = document.getElementById("submit-button");
+  if (!container || !count || !submitButton) return;
+
+  count.textContent = `${state.queuedFiles.length} / ${MAX_FILES}`;
+  submitButton.disabled = state.queuedFiles.length === 0;
+
+  if (!state.queuedFiles.length) {
+    container.innerHTML = '<div class="empty-state queue-empty-state queue-empty-state-minimal"></div>';
+    return;
+  }
+
+  container.innerHTML = state.queuedFiles
+    .map((item, index) => {
+      const preview = item.previewUrl && !isPdfFile(item.file)
+        ? `<img class="upload-thumb" src="${item.previewUrl}" alt="${escapeHtml(item.file.name)}">`
+        : `<div class="upload-thumb upload-thumb-pdf" aria-hidden="true"><span>PDF</span></div>`;
+      const kindLabel = isPdfFile(item.file) ? "PDF" : "图片";
+      const previewButton = item.previewUrl
+        ? `<button class="icon-button" type="button" data-preview-file="${item.id}">${previewActionLabel(item)}</button>`
+        : "";
+      return `
+        <article class="upload-item" data-queue-id="${item.id}" draggable="true">
+          <div class="upload-item-main">
+            ${preview}
+            <div class="upload-copy">
+              <div class="upload-title-row">
+                <strong>${escapeHtml(item.file.name || `${kindLabel}-${index + 1}`)}</strong>
+                <span class="file-chip">${kindLabel}</span>
               </div>
+              <p class="subtle">第 ${index + 1} 项 · ${(item.file.size / 1024 / 1024).toFixed(2)} MB</p>
             </div>
-          `;
-        })
-        .join("")}
-    </div>
-  `;
+          </div>
+          <div class="upload-actions">
+            ${previewButton}
+            <button class="icon-button" type="button" data-move-up="${item.id}" ${index === 0 ? "disabled" : ""}>上移</button>
+            <button class="icon-button" type="button" data-move-down="${item.id}" ${index === state.queuedFiles.length - 1 ? "disabled" : ""}>下移</button>
+            <button class="icon-button icon-button-danger" type="button" data-remove-file="${item.id}">删除</button>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
 }
 
-function renderActivity(events) {
-  if (!events || !events.length) {
-    return '<p class="subtle">暂无实时事件。</p>';
+function addFiles(files, source = "选择文件") {
+  const result = addFilesToQueue(state.queuedFiles, files);
+  state.queuedFiles = result.queue;
+  renderUploadQueue();
+  const feedback = buildUploadFeedback(result, source);
+  if (feedback) {
+    setUploadStatus(feedback.message, feedback.tone);
+  }
+}
+
+function moveQueueItem(queueId, direction) {
+  state.queuedFiles = moveQueueItems(state.queuedFiles, queueId, direction);
+  renderUploadQueue();
+}
+
+function removeQueueItem(queueId) {
+  const result = removeQueueItems(state.queuedFiles, queueId);
+  state.queuedFiles = result.queue;
+  revokePreview(result.removedItem);
+  renderUploadQueue();
+  if (!state.queuedFiles.length) {
+    setUploadStatus("", "info");
+  }
+}
+
+function previewQueueItem(queueId) {
+  const item = state.queuedFiles.find((entry) => entry.id === queueId);
+  if (!item?.previewUrl) return;
+  window.open(item.previewUrl, "_blank", "noopener");
+}
+
+function reorderQueueItem(sourceId, targetId) {
+  state.queuedFiles = reorderQueueItems(state.queuedFiles, sourceId, targetId);
+  renderUploadQueue();
+}
+
+function renderMobileJobCardActions(job) {
+  const mode = getMobileJobCardActionMode({
+    isMobile: isMobileViewport(),
+    isSelected: state.selectedJobId === job.id,
+    hasPdf: job.has_pdf,
+  });
+  if (mode !== "inline") {
+    return "";
   }
   return `
-    <div class="activity-list">
-      ${events
-        .map(
-          (event) => `
-            <div class="activity-row">
-              <span class="activity-time">${escapeHtml(formatEventTime(event.created_at))}</span>
-              <span class="activity-message">${escapeHtml(event.message)}</span>
-            </div>
-          `
-        )
-        .join("")}
+    <div class="job-card-actions-mobile">
+      <button class="icon-button" type="button" data-job-preview="${job.id}">打开预览</button>
+      <button class="icon-button" type="button" data-job-download="${job.id}">下载 PDF</button>
     </div>
   `;
 }
 
-async function fetchPdfBlob(jobId) {
-  const response = await fetch(`/jobs/${jobId}/preview`, { credentials: "same-origin" });
-  if (!response.ok) {
-    throw new Error("PDF 暂不可用");
-  }
-  return response.blob();
-}
-
-async function previewPdfInBrowser(jobId) {
-  const blob = await fetchPdfBlob(jobId);
-  const url = URL.createObjectURL(blob);
-  window.open(url, "_blank", "noopener");
-  window.setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
-}
-
-async function downloadPdfViaBrowser(jobId) {
-  const blob = await fetchPdfBlob(jobId);
-  const url = URL.createObjectURL(blob);
+function downloadPdf(jobId) {
   const link = document.createElement("a");
-  link.href = url;
+  link.href = `/jobs/${jobId}/download`;
   link.download = `${jobId}.pdf`;
   document.body.appendChild(link);
   link.click();
   link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
-}
-
-function setView(view) {
-  currentView = view;
-  const newTaskView = document.getElementById("new-task-view");
-  const taskHistoryView = document.getElementById("task-history-view");
-  const navNew = document.getElementById("nav-new-task");
-  const navHistory = document.getElementById("nav-task-history");
-
-  if (view === "new") {
-    newTaskView?.classList.add("view-active");
-    taskHistoryView?.classList.remove("view-active");
-    navNew?.classList.add("nav-item-active");
-    navHistory?.classList.remove("nav-item-active");
-  } else {
-    newTaskView?.classList.remove("view-active");
-    taskHistoryView?.classList.add("view-active");
-    navNew?.classList.remove("nav-item-active");
-    navHistory?.classList.add("nav-item-active");
-  }
 }
 
 function renderJobList(jobs) {
@@ -149,118 +240,218 @@ function renderJobList(jobs) {
   if (!container) return;
 
   if (!jobs.length) {
-    container.innerHTML = '<p class="subtle">暂无任务。</p>';
+    container.innerHTML = '<div class="empty-state compact-empty"></div>';
     return;
   }
 
   container.innerHTML = jobs
-    .map(
-      (job) => `
-    <article class="job-card ${selectedJobId === job.id ? "job-card-active" : ""}" data-job-id="${job.id}">
-      <div class="job-topline">
-        <strong>${job.id.slice(0, 8)}</strong>
-        <span class="status status-${job.status}">${statusLabel(job.status)}</span>
-      </div>
-      <p class="mono">${escapeHtml(formatEventTime(job.created_at))}</p>
-      <div class="progress-strip">
-        <div class="progress-fill" style="width:${job.progress.percent}%"></div>
-      </div>
-      <p class="subtle">${job.progress.percent}% · ${escapeHtml(job.progress.current_step)}</p>
-    </article>
-  `
-    )
+    .map((job) => {
+      const progressNarrative = getProgressNarrative({
+        status: job.status,
+        percent: job.progress.percent,
+        currentStep: job.progress.current_step,
+      });
+      const isWarn = ["failed", "timed_out"].includes(job.status);
+      return `
+        <article class="job-card job-card-minimal ${state.selectedJobId === job.id ? "job-card-active" : ""} ${isWarn ? "job-card-warn" : ""}" data-job-id="${job.id}" title="${escapeHtml(job.id)}">
+          <div class="job-card-copy job-card-copy-minimal">
+            <div class="job-meta-row job-meta-row-minimal">
+              <strong>${escapeHtml(formatTime(job.created_at))}</strong>
+              <span class="file-chip">${escapeHtml(modeLabel(job.accuracy_mode))}</span>
+            </div>
+            <div class="progress-strip">
+              <div class="progress-fill" style="width:${job.progress.percent}%"></div>
+            </div>
+            <p class="subtle">${job.progress.percent}% · ${escapeHtml(progressNarrative)}</p>
+            ${renderMobileJobCardActions(job)}
+          </div>
+        </article>
+      `;
+    })
     .join("");
 
-  container.querySelectorAll(".job-card").forEach((element) => {
-    element.addEventListener("click", async () => {
-      selectedJobId = element.dataset.jobId;
-      lastDetailSignature = null;
-      setView("history");
-      await refreshJobs();
-      await loadJobDetail(selectedJobId);
+  container.querySelectorAll(".job-card").forEach((card) => {
+    card.addEventListener("click", async () => {
+      state.selectedJobId = card.dataset.jobId;
+      state.detailPreviewExpanded = false;
+      state.lastDetailSignature = null;
+      renderJobList(state.jobs);
+      await loadJobDetail(state.selectedJobId);
+    });
+  });
+
+  container.querySelectorAll("[data-job-preview]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      window.open(`/jobs/${button.dataset.jobPreview}/preview`, "_blank", "noopener");
+    });
+  });
+
+  container.querySelectorAll("[data-job-download]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      downloadPdf(button.dataset.jobDownload);
     });
   });
 }
 
+function renderUploadedFiles(files) {
+  if (!files?.length) {
+    return "";
+  }
+  return `
+    <div class="upload-ribbon">
+      ${files
+        .map((file) => {
+          const extension = fileExtension(file.original_name || file.stored_name);
+          if (IMAGE_EXTENSIONS.has(extension)) {
+            return `
+              <a class="upload-ribbon-item" href="${file.preview_url}" target="_blank" rel="noopener">
+                <img class="upload-ribbon-thumb" src="${file.preview_url}" alt="${escapeHtml(file.original_name)}">
+                <span>${escapeHtml(file.original_name)}</span>
+              </a>
+            `;
+          }
+          return `
+            <a class="upload-ribbon-item" href="${file.preview_url}" target="_blank" rel="noopener">
+              <span>${escapeHtml(file.original_name)}</span>
+            </a>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
+function renderPdfBlock(job) {
+  if (isMobileViewport()) {
+    return "";
+  }
+  const showInlinePreview = shouldEmbedPdfPreview({
+    hasPdf: job.has_pdf,
+    isMobile: isMobileViewport(),
+    previewExpanded: state.detailPreviewExpanded,
+  });
+  const actionButtons = `
+    <div class="detail-actions">
+      <button class="btn btn-primary" type="button" data-preview-action>${showInlinePreview ? "新窗口打开" : "打开预览"}</button>
+      <button class="btn btn-ghost" type="button" data-download-action>下载 PDF</button>
+    </div>
+  `;
+
+  const mode = job.has_pdf ? (isMobileViewport() ? "buttons" : "iframe") : "pending";
+  if (mode === "pending") {
+    return "";
+  }
+  if (mode === "buttons") {
+    return actionButtons;
+  }
+  if (!showInlinePreview) {
+    return `${actionButtons}<div class="pdf-inline-placeholder subtle">点击“打开预览”后，会在这里展开 PDF。</div>`;
+  }
+  return `${actionButtons}<iframe class="pdf-frame" src="/jobs/${job.id}/preview#toolbar=1"></iframe>`;
+}
+
+function bindDetailActions(jobId) {
+  document.querySelector("[data-preview-action]")?.addEventListener("click", () => {
+    if (isMobileViewport()) {
+      window.open(`/jobs/${jobId}/preview`, "_blank", "noopener");
+      return;
+    }
+    if (!state.detailPreviewExpanded) {
+      state.detailPreviewExpanded = true;
+      state.lastDetailSignature = null;
+      loadJobDetail(jobId);
+      return;
+    }
+    window.open(`/jobs/${jobId}/preview`, "_blank", "noopener");
+  });
+  document.querySelector("[data-download-action]")?.addEventListener("click", () => {
+    downloadPdf(jobId);
+  });
+  document.querySelector("[data-retry-action]")?.addEventListener("click", async () => {
+    try {
+      const response = await fetch(`/jobs/${jobId}/retry`, {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        throw new Error(payload.detail || "重新解析失败");
+      }
+      state.selectedJobId = payload.job_id;
+      state.detailPreviewExpanded = false;
+      state.lastDetailSignature = null;
+      setView("history");
+      await refreshJobs();
+      await loadJobDetail(payload.job_id);
+    } catch (error) {
+      window.alert(error.message || "重新解析失败");
+    }
+  });
+}
+
 async function loadJobDetail(jobId) {
+  if (getHistoryDetailMode({ isMobile: isMobileViewport() }) === "hidden") {
+    const detail = document.getElementById("job-detail");
+    if (detail) detail.innerHTML = "";
+    state.lastDetailSignature = null;
+    return;
+  }
   const detail = document.getElementById("job-detail");
   if (!detail || !jobId) return;
 
   const response = await fetch(`/jobs/${jobId}`, { credentials: "same-origin" });
   if (!response.ok) {
-    detail.innerHTML = '<p class="subtle">任务详情加载失败。</p>';
-    lastDetailSignature = null;
+    detail.innerHTML = "";
+    state.lastDetailSignature = null;
     return;
   }
 
   const payload = await response.json();
-  const job = payload.job;
-  const progress = payload.progress;
-  const timing = payload.timing;
-  const events = payload.events || [];
-  const queuePosition = payload.queue_position;
+  const { job, progress, files } = payload;
   const detailSignature = JSON.stringify({
     id: job.id,
     status: job.status,
     has_pdf: job.has_pdf,
-    queue_position: queuePosition || 0,
     progress_percent: progress.percent,
     progress_step: progress.current_step,
-    timing_total: timing.total_seconds,
-    timing_running: timing.running_seconds,
-    timeline: (timing.timeline || []).map((stage) => `${stage.stage}:${stage.state}:${stage.duration_label || ""}`),
-    events: events.map((event) => `${event.created_at}:${event.message}`),
+    files: (files || []).map((file) => `${file.stored_name}:${file.original_name}`),
+    mobile: isMobileViewport(),
+    previewExpanded: state.detailPreviewExpanded,
   });
 
-  if (lastDetailSignature === detailSignature) {
+  if (state.lastDetailSignature === detailSignature) {
     return;
   }
-  lastDetailSignature = detailSignature;
+  state.lastDetailSignature = detailSignature;
 
-  const queueLine = queuePosition ? `<p class="subtle">排队位置：第 ${queuePosition} 位</p>` : "";
-  const pdfBlock = job.has_pdf
-    ? `
-        <p class="card-links">
-          <button class="link-button" type="button" onclick="previewPdfInBrowser('${job.id}')">浏览器预览</button>
-          <button class="link-button" type="button" onclick="downloadPdfViaBrowser('${job.id}')">浏览器下载</button>
-        </p>
-        <iframe class="pdf-frame" src="/jobs/${job.id}/preview#toolbar=1"></iframe>
-      `
-    : '<p class="subtle">结果生成后会在这里显示预览与下载入口。</p>';
+  const retryBlock = ["failed", "timed_out"].includes(job.status)
+    ? '<button class="btn btn-ghost" type="button" data-retry-action>重新解析</button>'
+    : "";
+  const progressNarrative = getProgressNarrative({
+    status: job.status,
+    percent: progress.percent,
+    currentStep: progress.current_step,
+  });
 
   detail.innerHTML = `
-    <div class="detail-main">
-      <h2>${statusLabel(job.status)}</h2>
+    <div class="detail-stack detail-stack-minimal">
+      <div class="detail-meta-row">
+        <span class="subtle">${escapeHtml(formatTime(job.created_at))}</span>
+        <span class="file-chip">${escapeHtml(modeLabel(job.accuracy_mode))}</span>
+      </div>
       <div class="progress-strip progress-large">
         <div class="progress-fill" style="width:${progress.percent}%"></div>
       </div>
-      <p class="subtle">${progress.percent}% · ${escapeHtml(progress.current_step)}</p>
-      ${queueLine}
-      <div class="timing-grid">
-        <div class="timing-card">
-          <span class="subtle">总耗时</span>
-          <strong>${escapeHtml(timing.total_label)}</strong>
-        </div>
-        <div class="timing-card">
-          <span class="subtle">排队耗时</span>
-          <strong>${escapeHtml(timing.queued_label)}</strong>
-        </div>
-        <div class="timing-card">
-          <span class="subtle">运行耗时</span>
-          <strong>${escapeHtml(timing.running_label)}</strong>
-        </div>
-      </div>
-      <div class="timing-panel">
-        <h3>阶段进度</h3>
-        ${renderTimeline(timing.timeline, job.status)}
-      </div>
-      <div class="timing-panel">
-        <h3>实时事件</h3>
-        ${renderActivity(events)}
-      </div>
-      ${pdfBlock}
+      <p class="subtle">${progress.percent}% · ${escapeHtml(progressNarrative)}</p>
+      ${renderUploadedFiles(files)}
+      ${renderPdfBlock(job)}
+      ${retryBlock}
     </div>
   `;
+
+  bindDetailActions(job.id);
 }
 
 async function refreshJobs() {
@@ -268,23 +459,47 @@ async function refreshJobs() {
   if (!response.ok) return;
 
   const jobs = await response.json();
+  state.jobs = jobs;
+  state.selectedJobId = resolveSelectedJobId({
+    selectedJobId: state.selectedJobId,
+    jobs,
+  });
   renderJobList(jobs);
+  if (state.currentView === "history" && getHistoryDetailMode({ isMobile: isMobileViewport() }) === "panel" && state.selectedJobId) {
+    await loadJobDetail(state.selectedJobId);
+  } else if (state.currentView === "history") {
+    const detail = document.getElementById("job-detail");
+    if (detail) detail.innerHTML = "";
+  }
+}
 
-  if (!selectedJobId && jobs.length) {
-    selectedJobId = jobs[0].id;
-    lastDetailSignature = null;
+function schedulePolling() {
+  if (state.pollTimer) {
+    window.clearTimeout(state.pollTimer);
   }
-  if (selectedJobId && jobs.some((job) => job.id === selectedJobId) && currentView === "history") {
-    await loadJobDetail(selectedJobId);
-  }
+  const hasActiveJobs = state.jobs.some((job) => job.status === "queued" || job.status === "running");
+  const delay = hasActiveJobs ? 3000 : 10000;
+  state.pollTimer = window.setTimeout(async () => {
+    await refreshJobs();
+    schedulePolling();
+  }, delay);
 }
 
 async function submitUpload(event) {
   event.preventDefault();
-  const status = document.getElementById("upload-status");
-  const form = event.currentTarget;
-  const formData = new FormData(form);
-  status.textContent = "正在提交任务...";
+  if (!state.queuedFiles.length) {
+    setUploadStatus("请先上传题目。", "error");
+    return;
+  }
+
+  const formData = new FormData();
+  const selectedMode = document.querySelector('input[name="accuracy_mode"]:checked')?.value || "standard";
+  formData.append("accuracy_mode", selectedMode);
+  buildSubmissionEntries(state.queuedFiles).forEach((entry) => {
+    formData.append(entry.name, entry.file, entry.filename);
+  });
+
+  setUploadStatus("正在开始解题...", "info");
 
   const response = await fetch("/jobs", {
     method: "POST",
@@ -294,29 +509,156 @@ async function submitUpload(event) {
   const payload = await response.json();
 
   if (!response.ok) {
-    status.textContent = payload.detail || "提交失败";
+    setUploadStatus(payload.detail || "提交失败", "error");
     return;
   }
 
-  selectedJobId = payload.job_id;
-  lastDetailSignature = null;
-  status.textContent = `任务已进入队列，位置：${payload.queue_position || "处理中"}`;
-  form.reset();
+  updateBalance(Number(payload.balance_credits));
+  resetQueue();
+  document.getElementById("upload-form")?.reset();
+  state.selectedJobId = payload.job_id;
+  state.detailPreviewExpanded = false;
+  state.lastDetailSignature = null;
+  setUploadStatus(payload.queue_position ? `题目已提交，当前排队第 ${payload.queue_position} 位。` : "题目已提交，已开始解析。", "success");
   setView("history");
   await refreshJobs();
-  await loadJobDetail(selectedJobId);
+  await loadJobDetail(payload.job_id);
+  schedulePolling();
 }
 
-document.getElementById("upload-form")?.addEventListener("submit", submitUpload);
-document.getElementById("refresh-button")?.addEventListener("click", refreshJobs);
-document.getElementById("nav-new-task")?.addEventListener("click", () => setView("new"));
-document.getElementById("nav-task-history")?.addEventListener("click", async () => {
-  setView("history");
-  await refreshJobs();
-  if (selectedJobId) {
-    await loadJobDetail(selectedJobId);
+function handlePaste(event) {
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+  const files = clipboardItemsToFiles(event.clipboardData?.items || []);
+  if (!files.length) return;
+  event.preventDefault();
+  addFiles(files, "粘贴截图");
+}
+
+function bindUploadInteractions() {
+  const fileInput = document.getElementById("file-input");
+  const dropZone = document.getElementById("drop-zone");
+  const queue = document.getElementById("upload-queue");
+
+  document.getElementById("pick-files-button")?.addEventListener("click", () => fileInput?.click());
+
+  fileInput?.addEventListener("change", (event) => {
+    addFiles(event.currentTarget.files, "选择文件");
+    event.currentTarget.value = "";
+  });
+
+  ["dragenter", "dragover"].forEach((eventName) => {
+    dropZone?.addEventListener(eventName, (event) => {
+      event.preventDefault();
+      dropZone.classList.add("drop-zone-active");
+    });
+  });
+  ["dragleave", "dragend"].forEach((eventName) => {
+    dropZone?.addEventListener(eventName, () => {
+      dropZone.classList.remove("drop-zone-active");
+    });
+  });
+  dropZone?.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dropZone.classList.remove("drop-zone-active");
+    addFiles(event.dataTransfer?.files, "拖拽上传");
+  });
+  dropZone?.addEventListener("click", (event) => {
+    const target = event.target;
+    if (target instanceof HTMLElement && target.closest("button")) return;
+    fileInput?.click();
+  });
+
+  queue?.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (target.dataset.removeFile) {
+      removeQueueItem(target.dataset.removeFile);
+    } else if (target.dataset.moveUp) {
+      moveQueueItem(target.dataset.moveUp, -1);
+    } else if (target.dataset.moveDown) {
+      moveQueueItem(target.dataset.moveDown, 1);
+    } else if (target.dataset.previewFile) {
+      previewQueueItem(target.dataset.previewFile);
+    }
+  });
+
+  queue?.addEventListener("dragstart", (event) => {
+    const item = event.target instanceof HTMLElement ? event.target.closest(".upload-item") : null;
+    if (!item) return;
+    state.dragQueueId = item.dataset.queueId || null;
+    item.classList.add("upload-item-dragging");
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", state.dragQueueId || "");
+    }
+  });
+
+  queue?.addEventListener("dragover", (event) => {
+    const item = event.target instanceof HTMLElement ? event.target.closest(".upload-item") : null;
+    if (!item) return;
+    event.preventDefault();
+    item.classList.add("upload-item-drop-target");
+  });
+
+  queue?.addEventListener("dragleave", (event) => {
+    const item = event.target instanceof HTMLElement ? event.target.closest(".upload-item") : null;
+    item?.classList.remove("upload-item-drop-target");
+  });
+
+  queue?.addEventListener("drop", (event) => {
+    const item = event.target instanceof HTMLElement ? event.target.closest(".upload-item") : null;
+    if (!item) return;
+    event.preventDefault();
+    item.classList.remove("upload-item-drop-target");
+    reorderQueueItem(state.dragQueueId, item.dataset.queueId || "");
+  });
+
+  queue?.addEventListener("dragend", () => {
+    state.dragQueueId = null;
+    queue.querySelectorAll(".upload-item").forEach((item) => {
+      item.classList.remove("upload-item-dragging", "upload-item-drop-target");
+    });
+  });
+
+  document.addEventListener("paste", handlePaste);
+}
+
+function bindViewNavigation() {
+  document.querySelectorAll("[data-view-target]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const view = button.dataset.viewTarget;
+      setView(view);
+      if (view === "history") {
+        await refreshJobs();
+      }
+    });
+  });
+  document.getElementById("refresh-button")?.addEventListener("click", async () => {
+    await refreshJobs();
+    schedulePolling();
+  });
+}
+
+window.addEventListener("resize", () => {
+  syncHistoryDetailVisibility();
+  if (state.currentView === "history" && state.selectedJobId) {
+    state.lastDetailSignature = null;
+    loadJobDetail(state.selectedJobId);
   }
 });
 
-setInterval(refreshJobs, 5000);
-refreshJobs();
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState === "visible") {
+    await refreshJobs();
+    schedulePolling();
+  }
+});
+
+document.getElementById("upload-form")?.addEventListener("submit", submitUpload);
+
+bindUploadInteractions();
+bindViewNavigation();
+syncHistoryDetailVisibility();
+renderUploadQueue();
+refreshJobs().finally(schedulePolling);

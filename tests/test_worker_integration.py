@@ -10,6 +10,8 @@ from app.worker import WorkerResult, apply_worker_result
 def test_apply_successful_worker_result(tmp_path: Path):
     db = Database(tmp_path / "app.db")
     user_id = db.get_user_by_username("admin")["id"]
+    db.add_user_credits(user_id, 10)
+    starting_balance = db.get_user_by_id(user_id)["balance_credits"]
     job_id = db.create_job(user_id=user_id, original_filenames=["problem.png"])
     db.transition_job(job_id, "running")
     job_dir = tmp_path / "data" / "jobs" / job_id / "result"
@@ -26,17 +28,23 @@ def test_apply_successful_worker_result(tmp_path: Path):
             summary="done",
             error=None,
             raw_message='{"status":"succeeded"}',
+            final_cost=4,
         ),
     )
 
     stored = db.get_job(job_id)
     assert stored["status"] == "succeeded"
     assert stored["pdf_path"].endswith("answer.pdf")
+    assert stored["billing_status"] == "settled"
+    assert stored["final_cost"] == 4
+    assert db.get_user_by_id(user_id)["balance_credits"] == starting_balance - 4
 
 
 def test_apply_timed_out_worker_result(tmp_path: Path):
     db = Database(tmp_path / "app.db")
     user_id = db.get_user_by_username("admin")["id"]
+    db.add_user_credits(user_id, 10)
+    starting_balance = db.get_user_by_id(user_id)["balance_credits"]
     job_id = db.create_job(user_id=user_id, original_filenames=["problem.png"])
     db.transition_job(job_id, "running")
 
@@ -55,6 +63,9 @@ def test_apply_timed_out_worker_result(tmp_path: Path):
     stored = db.get_job(job_id)
     assert stored["status"] == "timed_out"
     assert stored["error_message"] == "timed out"
+    assert stored["billing_status"] == "waived"
+    assert stored["final_cost"] == 0
+    assert db.get_user_by_id(user_id)["balance_credits"] == starting_balance
 
 
 def test_successful_job_can_be_downloaded(app):

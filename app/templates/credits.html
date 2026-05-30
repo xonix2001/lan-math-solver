@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>积分中心 | AI Math Solver</title>
+  <link rel="stylesheet" href="/static/styles.css?v=frontend-20260530">
+</head>
+<body>
+  <main class="admin-shell">
+    <header class="admin-head">
+      <div>
+        <h1>积分中心</h1>
+        <p class="subtle">查看当前余额和最近积分流水。</p>
+      </div>
+      <div class="admin-actions">
+        <a class="btn btn-ghost" href="/jobs">返回解题器</a>
+        <form method="post" action="/logout">
+          <button class="btn btn-ghost" type="submit">退出</button>
+        </form>
+      </div>
+    </header>
+
+    <section class="admin-grid">
+      <article class="panel">
+        <h2>当前余额</h2>
+        <div class="metric-grid">
+          <div class="metric-card">
+            <span>可用积分</span>
+            <strong>{{ '%.2f'|format(user.balance_credits or 0) }}</strong>
+          </div>
+        </div>
+        <p class="subtle">充值请联系管理员，管理员可在后台为账号加积分。</p>
+      </article>
+
+      <article class="panel">
+        <h2>最近流水</h2>
+        <div class="table-list">
+          {% for item in credits %}
+          <div class="table-row">
+            <div>
+              <strong>{{ item.transaction_type }}</strong>
+              <p class="subtle">{{ item.note or '积分变动' }} · {{ item.created_at }}</p>
+            </div>
+            <span class="subtle">{{ '%+.2f'|format(item.amount or 0) }} · 余额 {{ '%.2f'|format(item.balance_after or 0) }}</span>
+          </div>
+          {% else %}
+          <p class="subtle">暂无积分流水。</p>
+          {% endfor %}
+        </div>
+      </article>
+    </section>
+  </main>
+</body>
+</html>

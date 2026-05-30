@@ -11,6 +11,7 @@ def test_only_three_jobs_start_running(tmp_path: Path):
     queue = QueueManager(db, data_dir=tmp_path / "data", worker_slots=3)
 
     user_id = db.get_user_by_username("admin")["id"]
+    db.add_user_credits(user_id, 10)
     job_ids = []
     for index in range(4):
         job_id = db.create_job(user_id=user_id, original_filenames=[f"{index}.png"])
@@ -28,6 +29,7 @@ def test_recover_running_jobs_to_queue(tmp_path: Path):
     db = Database(tmp_path / "app.db")
     queue = QueueManager(db, data_dir=tmp_path / "data", worker_slots=3)
     user_id = db.get_user_by_username("admin")["id"]
+    db.add_user_credits(user_id, 10)
     job_id = db.create_job(user_id=user_id, original_filenames=["problem.png"])
     db.transition_job(job_id, "running")
 
@@ -41,6 +43,7 @@ def test_recover_running_job_with_existing_pdf_marks_succeeded(tmp_path: Path):
     db = Database(tmp_path / "app.db")
     queue = QueueManager(db, data_dir=tmp_path / "data", worker_slots=3)
     user_id = db.get_user_by_username("admin")["id"]
+    db.add_user_credits(user_id, 10)
     job_id = db.create_job(user_id=user_id, original_filenames=["problem.png"])
     db.transition_job(job_id, "running")
     pdf_path = queue.ensure_job_dirs(job_id) / "result" / "answer.pdf"
@@ -58,6 +61,7 @@ def test_recover_queued_job_with_existing_pdf_marks_succeeded(tmp_path: Path):
     db = Database(tmp_path / "app.db")
     queue = QueueManager(db, data_dir=tmp_path / "data", worker_slots=3)
     user_id = db.get_user_by_username("admin")["id"]
+    db.add_user_credits(user_id, 10)
     job_id = db.create_job(user_id=user_id, original_filenames=["problem.png"])
     pdf_path = queue.ensure_job_dirs(job_id) / "result" / "answer.pdf"
     pdf_path.write_bytes(b"%PDF-1.4 recovered")
@@ -74,6 +78,7 @@ def test_fourth_job_starts_after_first_completes(tmp_path: Path):
     db = Database(tmp_path / "app.db")
     queue = QueueManager(db, data_dir=tmp_path / "data", worker_slots=3)
     user_id = db.get_user_by_username("admin")["id"]
+    db.add_user_credits(user_id, 10)
     job_ids = [db.create_job(user_id=user_id, original_filenames=[f"{index}.png"]) for index in range(4)]
 
     first_batch = queue.claim_available_jobs()
@@ -107,6 +112,7 @@ def test_create_app_does_not_requeue_running_jobs_during_import(tmp_path: Path):
     db_path = tmp_path / "runtime" / "app.db"
     db = Database(db_path)
     user_id = db.get_user_by_username("admin")["id"]
+    db.add_user_credits(user_id, 10)
     job_id = db.create_job(user_id=user_id, original_filenames=["problem.png"])
     db.transition_job(job_id, "running")
 

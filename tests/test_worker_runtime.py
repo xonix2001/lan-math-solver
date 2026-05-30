@@ -479,6 +479,89 @@ def test_detect_problem_count_from_latex_uses_problem_boxes():
     assert detect_problem_count_from_latex(tex) == 21
 
 
+def test_worker_result_carries_final_cost_from_problem_count(tmp_path: Path):
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+    jpg_path = tmp_path / "problem.jpg"
+    from PIL import Image
+
+    Image.new("RGB", (24, 24), (0, 0, 0)).save(jpg_path, format="JPEG")
+    original_compile_pdf = worker.compile_pdf
+
+    class FakeStdin:
+        def write(self, data):
+            self.data = data
+
+        async def drain(self):
+            return None
+
+        def close(self):
+            return None
+
+        async def wait_closed(self):
+            return None
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdin = FakeStdin()
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+
+        async def wait(self):
+            return 0
+
+    async def fake_exec(*args, **kwargs):
+        process = FakeProcess()
+
+        async def emit_later():
+            latex = (
+                "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+                "\\usepackage{tcolorbox}\n"
+                "\\tcbuselibrary{breakable}\n"
+                "\\newtcolorbox{problembox}[1]{breakable,title=#1}\n"
+                "\\newtcolorbox{answerbox}{breakable,title=最终答案}\n"
+                "\\begin{document}\n"
+                "\\section*{答案解析}\n"
+                "\\begin{problembox}{第 1 题}A\\end{problembox}\n"
+                "\\begin{problembox}{第 2 题}B\\end{problembox}\n"
+                "\\section*{关键公式与依据}\n"
+                "公式\n"
+                "\\section*{最终答案}\n"
+                "\\begin{answerbox}答案\\end{answerbox}\n"
+                "\\end{document}\n"
+            )
+            message = json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "text": latex},
+                }
+            )
+            process.stdout.feed_data(f"{message}\n".encode())
+            process.stdout.feed_eof()
+            process.stderr.feed_eof()
+
+        asyncio.create_task(emit_later())
+        return process
+
+    async def fake_compile_pdf(job_dir, tex_path, log_path, progress_callback=None):
+        pdf_path = job_dir / "result" / "answer.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+        return CompileResult(pdf_path, None, "")
+
+    original = asyncio.create_subprocess_exec
+    asyncio.create_subprocess_exec = fake_exec
+    worker.compile_pdf = fake_compile_pdf
+    try:
+        result = asyncio.run(worker.run(tmp_path, [jpg_path], accuracy_mode="high"))
+    finally:
+        asyncio.create_subprocess_exec = original
+        worker.compile_pdf = original_compile_pdf
+
+    assert result.status == "succeeded"
+    assert result.final_cost == 6.0
+
+
 def test_worker_regenerates_full_latex_when_first_output_is_json(tmp_path: Path):
     settings = Settings({"CODEX_ENABLED": True})
     worker = CodexWorker(settings)

@@ -90,6 +90,7 @@ class WorkerResult:
     raw_message: str
     raw_output_path: Path | None = None
     log_path: Path | None = None
+    final_cost: float | None = None
 
 
 def apply_worker_result(db: Database, job_id: str, result: WorkerResult) -> None:
@@ -102,6 +103,8 @@ def apply_worker_result(db: Database, job_id: str, result: WorkerResult) -> None
         raw_output_path=str(result.raw_output_path) if result.raw_output_path else None,
         log_path=str(result.log_path) if result.log_path else None,
     )
+    if result.status == "succeeded" and result.final_cost is not None:
+        db.settle_job_billing(job_id, result.final_cost)
 
 
 class CodexWorker:
@@ -517,6 +520,8 @@ class CodexWorker:
                         progress_callback=progress_callback,
                     )
             if compile_result.pdf_path is not None and compile_result.error is None:
+                problem_count = detect_problem_count_from_latex(tex_source)
+                final_cost = float(problem_count * (3 if accuracy_mode == "high" else 1))
                 return WorkerResult(
                     status="succeeded",
                     pdf_path=compile_result.pdf_path,
@@ -525,6 +530,7 @@ class CodexWorker:
                     raw_message=agent_message,
                     raw_output_path=raw_output_path if raw_output_path.exists() else None,
                     log_path=log_path,
+                    final_cost=final_cost,
                 )
             error_message = compile_result.error or "XeLaTeX finished but result/answer.pdf was not produced."
             return WorkerResult(
