@@ -62,6 +62,35 @@ CIRCLED_NUMERALS = {
     "⑨": r"\ding{180}",
     "⑩": r"\ding{181}",
 }
+TCB_LIBRARY_RE = re.compile(r"\\tcbuselibrary\{([^}]*)\}")
+TEXT_ENUM_DISPLAY_RE = re.compile(
+    r"\\\[\s*\n?\s*(?P<body>\(\d+\)\\?\s+.+?)\s*\n?\s*\\\]",
+    re.DOTALL,
+)
+INLINE_MATH_IN_ENUM_RE = re.compile(
+    r"(?<![\\$])"
+    r"("
+    r"\\angle\s+[A-Za-z]+"
+    r"|\\sin\s+[A-Za-z]+"
+    r"|(?<![\\(])\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)?\s*\\(?:perp|parallel|le|ge|ne|cdot|times)\s*[A-Za-z0-9]+(?:_[A-Za-z0-9]+)?\b(?!\\\))"
+    r"|[A-Za-z]\([^)]+\)"
+    r"|\([A-Za-z0-9,+\\\s^_{}.-]+\\(?:infty|frac|sqrt|le|ge|pi|theta|alpha|beta|gamma)[A-Za-z0-9,+\\\s^_{}.-]*\)"
+    r")"
+)
+BARE_LATEX_COMMAND_MATH_RE = re.compile(
+    r"(?<![\\$])"
+    r"("
+    r"\\frac\{[^{}\n]*(?:\{[^{}\n]*\}[^{}\n]*)*\}\{[^{}\n]*(?:\{[^{}\n]*\}[^{}\n]*)*\}"
+    r"|\\sqrt\{[^{}\n]+\}"
+    r"|[A-Za-z]+_[A-Za-z0-9]+"
+    r")"
+)
+INLINE_MATH_BARE_COMPARISON_RE = re.compile(
+    r"\\\((?P<left>(?:(?!\\\().)*?)\\\)\\(?P<op>le|ge|ne|lt|gt)\s*(?P<right>[A-Za-z0-9]+)"
+)
+INLINE_MATH_BARE_EQUATION_RE = re.compile(
+    r"\\\((?P<left>(?:(?!\\\().)*?)\\\)=(?P<right>[A-Za-z0-9\\^_+\-*/{}]+)"
+)
 TEXT_SYMBOL_REWRITES = str.maketrans(
     {
         "①": "（1）",
@@ -276,6 +305,11 @@ def latex_document_from_text(text: str) -> str | None:
         end = stripped.find("```", start + 6)
         if end != -1:
             candidates.insert(0, stripped[start + 6 : end].strip())
+    if "```" in stripped and "```latex" not in stripped and "```tex" not in stripped:
+        start = stripped.find("```")
+        end = stripped.find("```", start + 3)
+        if end != -1:
+            candidates.insert(0, stripped[start + 3 : end].strip())
     if r"\documentclass" in stripped and r"\end{document}" in stripped:
         start = stripped.find(r"\documentclass")
         end = stripped.rfind(r"\end{document}") + len(r"\end{document}")
@@ -285,7 +319,7 @@ def latex_document_from_text(text: str) -> str | None:
             continue
         if r"\begin{document}" not in candidate or r"\end{document}" not in candidate:
             continue
-        if r"\section*{答案解析}" not in candidate:
+        if r"\section*{答案解析}" not in candidate and r"\begin{problembox}" not in candidate:
             continue
         return normalize_latex_document(candidate).rstrip() + "\n"
     return None
@@ -293,6 +327,25 @@ def latex_document_from_text(text: str) -> str | None:
 
 def normalize_latex_document(tex: str) -> str:
     normalized = tex
+    normalized = unwrap_text_enumeration_display_math(normalized)
+    normalized = wrap_bare_latex_math_commands(normalized)
+    if "enhanced" in normalized and r"\usepackage" in normalized and "tcolorbox" in normalized:
+        library_match = TCB_LIBRARY_RE.search(normalized)
+        if library_match:
+            libraries = [part.strip() for part in library_match.group(1).split(",") if part.strip()]
+            if "skins" not in libraries:
+                libraries.append("skins")
+                normalized = (
+                    normalized[: library_match.start()]
+                    + rf"\tcbuselibrary{{{','.join(libraries)}}}"
+                    + normalized[library_match.end() :]
+                )
+        else:
+            normalized = normalized.replace(
+                r"\begin{document}",
+                "\\tcbuselibrary{skins}\n\n\\begin{document}",
+                1,
+            )
     used_pifont = False
     for symbol, replacement in CIRCLED_NUMERALS.items():
         if symbol in normalized:
@@ -312,6 +365,140 @@ def normalize_latex_document(tex: str) -> str:
                 1,
             )
     return normalized
+
+
+def wrap_bare_latex_math_commands(tex: str) -> str:
+    lines = tex.splitlines()
+    in_display_math = False
+    in_math_environment = False
+    normalized_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(r"\["):
+            in_display_math = True
+            normalized_lines.append(line)
+            if stripped.endswith(r"\]") and stripped != r"\[":
+                in_display_math = False
+            continue
+        if stripped.endswith(r"\]"):
+            normalized_lines.append(line)
+            in_display_math = False
+            continue
+        if stripped.startswith(r"\begin{") and any(
+            env in stripped for env in ("equation", "align", "gather", "cases", "array", "matrix")
+        ):
+            in_math_environment = True
+        if stripped.startswith(r"\end{") and any(
+            env in stripped for env in ("equation", "align", "gather", "cases", "array", "matrix")
+        ):
+            in_math_environment = False
+            normalized_lines.append(line)
+            continue
+        if in_display_math or in_math_environment or is_structural_latex_line(stripped):
+            normalized_lines.append(line)
+            continue
+        normalized_lines.append(wrap_bare_latex_math_commands_in_line(line))
+    return "\n".join(normalized_lines) + ("\n" if tex.endswith("\n") else "")
+
+
+def is_structural_latex_line(stripped: str) -> bool:
+    return stripped.startswith(
+        (
+            r"\documentclass",
+            r"\usepackage",
+            r"\tcbuselibrary",
+            r"\newcommand",
+            r"\renewcommand",
+            r"\newenvironment",
+            r"\newtcolorbox",
+            r"\set",
+            r"\begin{",
+            r"\end{",
+            r"\section",
+            r"\subsection",
+            r"\paragraph",
+            r"\pagestyle",
+            r"\cfoot",
+            r"\newpage",
+            r"\item",
+        )
+    )
+
+
+def wrap_bare_latex_math_commands_in_line(line: str) -> str:
+    placeholders: list[str] = []
+    line = INLINE_MATH_BARE_COMPARISON_RE.sub(
+        lambda match: rf"\({match.group('left')}\{match.group('op')} {match.group('right')}\)",
+        line,
+    )
+    line = INLINE_MATH_BARE_EQUATION_RE.sub(
+        lambda match: rf"\({match.group('left')}={match.group('right')}\)",
+        line,
+    )
+    def protect(match: re.Match[str]) -> str:
+        placeholders.append(match.group(0))
+        return f"@@MATH{len(placeholders) - 1}@@"
+
+    protected = re.sub(r"\$[^$]*\$", protect, line)
+    protected = re.sub(r"\\\(.*?\\\)", protect, protected)
+    protected = INLINE_MATH_IN_ENUM_RE.sub(lambda match: rf"\({match.group(1).strip()}\)", protected)
+    protected = re.sub(r"\\\(.*?\\\)", protect, protected)
+    relation_placeholders: set[int] = set()
+
+    def merge_placeholder_relation(match: re.Match[str]) -> str:
+        left_index = int(match.group(1))
+        right_index = int(match.group(3))
+        relation_placeholders.update({left_index, right_index})
+        return rf"\(@@MATH{left_index}@@\{match.group(2)} @@MATH{right_index}@@\)"
+
+    protected = re.sub(r"@@MATH(\d+)@@\\(le|ge|ne|lt|gt)\s*@@MATH(\d+)@@", merge_placeholder_relation, protected)
+
+    def inline(match: re.Match[str]) -> str:
+        return rf"\({match.group(1)}\)"
+
+    protected = BARE_LATEX_COMMAND_MATH_RE.sub(inline, protected)
+    for index, value in enumerate(placeholders):
+        unwrapped = value
+        if index in relation_placeholders and unwrapped.startswith(r"\(") and unwrapped.endswith(r"\)"):
+            unwrapped = unwrapped[2:-2]
+        protected = protected.replace(f"@@MATH{index}@@", unwrapped)
+    return protected
+
+
+def unwrap_text_enumeration_display_math(tex: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        body = " ".join(match.group("body").strip().splitlines()).strip()
+        cjk_count = sum("\u4e00" <= char <= "\u9fff" for char in body)
+        has_inline_math = "$" in body
+        if cjk_count < 1 and not has_inline_math:
+            return match.group(0)
+        body = normalize_unwrapped_enumeration_text(body)
+        return body + "\n"
+
+    return TEXT_ENUM_DISPLAY_RE.sub(replace, tex)
+
+
+def normalize_unwrapped_enumeration_text(body: str) -> str:
+    body = re.sub(r"^\((\d+)\)\\?\s+", r"\\textbf{(\1)} ", body)
+    body = re.sub(r"\\text\{([^{}]*)\}", r"\1", body)
+
+    placeholders: list[str] = []
+
+    def protect(match: re.Match[str]) -> str:
+        placeholders.append(match.group(0))
+        return f"@@MATH{len(placeholders) - 1}@@"
+
+    body = re.sub(r"\$[^$]*\$", protect, body)
+    body = re.sub(r"\\\(.*?\\\)", protect, body)
+
+    def inline(match: re.Match[str]) -> str:
+        token = match.group(1).strip()
+        return rf"\({token}\)"
+
+    body = INLINE_MATH_IN_ENUM_RE.sub(inline, body)
+    for index, value in enumerate(placeholders):
+        body = body.replace(f"@@MATH{index}@@", value)
+    return body
 
 
 def latex_log_quality_issues(log_text: str) -> list[str]:

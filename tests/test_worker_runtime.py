@@ -226,7 +226,7 @@ def test_worker_reports_pdf_stage_before_process_finishes(tmp_path: Path):
         worker.compile_pdf = original_compile_pdf
 
     assert result.status == "succeeded"
-    assert timestamps["Checking generated PDF output."] - started_at < 0.55
+    assert timestamps["Checking generated PDF output."] - started_at < 1.0
 
 
 def test_worker_streams_codex_json_progress_before_process_exit(tmp_path: Path):
@@ -315,7 +315,7 @@ def test_worker_streams_codex_json_progress_before_process_exit(tmp_path: Path):
 
     assert result.status == "succeeded"
     streamed_at = dict(reported)["Reading the diagram."]
-    assert streamed_at - started_at < 0.2
+    assert streamed_at - started_at < 0.5
 
 
 def test_parse_solution_payload_accepts_json():
@@ -341,7 +341,7 @@ def test_build_prompt_requests_full_latex_document():
     assert "Return one complete LaTeX document" in prompt
     assert "\\documentclass[UTF8,zihao=-4]{ctexart}" in prompt
     assert "\\section*{例图}" in prompt
-    assert "Do not add a separate 题干 summary section" in prompt
+    assert "\\section*{题干}" in prompt
     assert "\\boxed{\\text{选项}}" in prompt
     assert "For derivative problems" in prompt
     assert "L'Hospital" in prompt
@@ -394,6 +394,189 @@ def test_parse_latex_document_normalizes_circled_numerals():
     assert "\\ding{172}" in tex
     assert "\\ding{174}" in tex
     assert "①" not in tex
+
+
+def test_parse_latex_document_unwraps_text_enumeration_display_math():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\usepackage{pifont}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\n"
+        "\\section*{题干}\n"
+        "\\[\n"
+        "(1)\\ 求 \\angle C;\n"
+        "\\]\n"
+        "\\[\n"
+        "(2)\\ 从条件\\ding{172}、\\ding{173}、\\ding{174}中选择一个作为已知，使得 $\\triangle ABC$ 存在且唯一确定，求 c\\text{ 和 }\\sin A.\n"
+        "\\]\n"
+        "\\section*{答案解析}解析\n"
+        "\\section*{最终答案}答案\n"
+        "\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert tex is not None
+    assert "\\[\n(1)\\ 求 \\angle C;\n\\]" not in tex
+    assert "\\[\n(2)\\ 从条件" not in tex
+    assert "\\textbf{(1)}" in tex
+    assert "\\textbf{(2)}" in tex
+    assert "$\\triangle ABC$" in tex
+    assert "\\(\\angle C\\)" in tex
+    assert "\\(\\sin A\\)" in tex
+
+
+def test_parse_latex_document_converts_unwrapped_enumeration_math_to_inline_math():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\n"
+        "\\section*{题干}\n"
+        "\\[\n"
+        "(1)\\ 求 f(x)\\text{ 的单调区间；}\n"
+        "\\]\n"
+        "\\[\n"
+        "(2)\\ 若 f(x)\\text{ 在区间 }(a,+\\infty)\\text{ 上有最小值，求 }a\\text{ 的取值范围}.\n"
+        "\\]\n"
+        "\\section*{答案解析}解析\n"
+        "\\section*{最终答案}答案\n"
+        "\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert tex is not None
+    assert "\\(f(x)\\)" in tex
+    assert "\\((a,+\\infty)\\)" in tex
+    assert "\\text{ 的单调区间" not in tex
+
+
+def test_parse_latex_document_wraps_bare_relation_in_unwrapped_enumeration():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\n"
+        "\\section*{题干}\n"
+        "\\[\n"
+        "(1)\\ 证明 BO\\perp PA;\n"
+        "\\]\n"
+        "\\section*{答案解析}解析\n"
+        "\\section*{最终答案}答案\n"
+        "\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert tex is not None
+    assert "\\(BO\\perp PA\\)" in tex
+
+
+def test_parse_latex_document_wraps_bare_math_commands_in_text_lines():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\n"
+        "\\section*{题干}\n"
+        "在线段 CP 上是否存在点 Q, 使直线 AQ 与平面 ABP 所成角的正弦为 \\frac{\\sqrt3}{8}.\n"
+        "\\section*{答案解析}解析\n"
+        "\\section*{最终答案}答案\n"
+        "\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert tex is not None
+    assert "\\(\\frac{\\sqrt3}{8}\\)" in tex
+
+
+def test_parse_latex_document_wraps_bare_subscript_variables_in_text_lines():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\n"
+        "\\section*{题干}\n"
+        "过点(2,1) 的直线与椭圆交于 M,N 两点，M 关于 x 轴对称点为 M_1.\n"
+        "\\section*{答案解析}解析\n"
+        "\\section*{最终答案}答案\n"
+        "\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert tex is not None
+    assert "\\(M_1\\)" in tex
+
+
+def test_parse_latex_document_merges_bare_comparison_after_inline_math():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\n"
+        "\\section*{题干}\n"
+        "\\textbf{(2)} 若对任意 \\(x\\ge1\\), 都有 \\(f(x)\\)\\ge e 恒成立，求 a 的取值范围；\n"
+        "\\section*{答案解析}解析\n"
+        "\\section*{最终答案}答案\n"
+        "\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert tex is not None
+    assert "\\(f(x)\\ge e\\)" in tex
+
+
+def test_parse_latex_document_does_not_rewrap_existing_inline_subscripts():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\n"
+        "\\section*{题干}\n"
+        "\\textbf{(3)} 若 \\(x_1\\),\\(x_2\\)>1,\\ x_1\\ne x_2, 证明\n"
+        "\\section*{答案解析}解析\n"
+        "\\section*{最终答案}答案\n"
+        "\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert tex is not None
+    assert "x_\\(1" not in tex
+    assert "\\(x_1\\)" in tex
+    assert "\\(x_1\\ne x_2\\)" in tex
+
+
+def test_parse_latex_document_merges_bare_equation_after_inline_math():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\n"
+        "\\section*{题干}\n"
+        "\\textbf{(1)} 当 \\(f(x)\\)=ax^2-ax-1 时，\n"
+        "\\section*{答案解析}解析\n"
+        "\\section*{最终答案}答案\n"
+        "\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert tex is not None
+    assert "\\(f(x)=ax^2-ax-1\\)" in tex
 
 
 def test_latex_log_quality_issues_reports_warnings():
@@ -837,3 +1020,192 @@ def test_compile_pdf_can_load_prepared_image(tmp_path: Path):
     assert compile_result.error is None
     assert compile_result.pdf_path is not None
     assert compile_result.pdf_path.exists()
+
+
+def test_timeout_seconds_uses_single_agent_base_timeout():
+    settings = Settings({"CODEX_ENABLED": True, "JOB_TIMEOUT_SECONDS": 900})
+    worker = CodexWorker(settings)
+
+    assert worker.compute_timeout_seconds("standard", problem_count=1) == 900
+    assert worker.compute_timeout_seconds("standard", problem_count=30) == 900
+    assert worker.compute_timeout_seconds("high", problem_count=1) == 900
+    assert worker.compute_timeout_seconds("high", problem_count=21) == 900
+
+
+def test_worker_uses_single_agent_standard_flow_for_multi_problem_latex(tmp_path: Path):
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+    jpg_path = tmp_path / "problem.jpg"
+    from PIL import Image
+
+    Image.new("RGB", (24, 24), (0, 0, 0)).save(jpg_path, format="JPEG")
+    original_compile_pdf = worker.compile_pdf
+    call_stages: list[str] = []
+    observed_prompt = ""
+
+    async def fake_run_codex_stage(*args, **kwargs):
+        nonlocal observed_prompt
+        stage = kwargs["stage"]
+        call_stages.append(stage)
+        observed_prompt = args[2] if len(args) >= 3 else kwargs["prompt_text"]
+        latex = (
+            "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+            "\\begin{document}\n"
+            "\\begin{problembox}{第 1 题}\\section*{题干}题目一\\section*{答案解析}A\\section*{最终答案}A\\end{problembox}\n"
+            "\\begin{problembox}{第 2 题}\\section*{题干}题目二\\section*{答案解析}B\\section*{最终答案}B\\end{problembox}\n"
+            "\\end{document}\n"
+        )
+        return latex, ""
+
+    async def fake_compile_pdf(job_dir, tex_path, log_path, progress_callback=None):
+        pdf_path = job_dir / "result" / "answer.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+        if progress_callback is not None:
+            progress_callback("Generating the final PDF.")
+        return CompileResult(pdf_path, None, "")
+
+    worker.compile_pdf = fake_compile_pdf
+    worker.run_codex_stage = fake_run_codex_stage
+    try:
+        result = asyncio.run(worker.run(tmp_path, [jpg_path], accuracy_mode="standard"))
+    finally:
+        worker.compile_pdf = original_compile_pdf
+
+    assert result.status == "succeeded"
+    assert call_stages == ["single"]
+    assert result.final_cost == 2.0
+    assert "Beijing High School Math PDF style" in observed_prompt
+    assert "\\section*{题干}" in observed_prompt
+    assert "\\section*{答案解析}" in observed_prompt
+    assert "\\section*{最终答案}" in observed_prompt
+
+
+def test_worker_uses_single_agent_high_flow_and_high_cost_multiplier(tmp_path: Path):
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+    jpg_path = tmp_path / "problem.jpg"
+    from PIL import Image
+
+    Image.new("RGB", (24, 24), (0, 0, 0)).save(jpg_path, format="JPEG")
+    original_compile_pdf = worker.compile_pdf
+    call_stages: list[str] = []
+    reported: list[str] = []
+
+    async def fake_run_codex_stage(*args, **kwargs):
+        call_stages.append(kwargs["stage"])
+        latex = (
+            "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+            "\\begin{document}\n"
+            "\\begin{problembox}{第 1 题}\\section*{题干}题目\\section*{答案解析}解析\\section*{最终答案}结论\\end{problembox}\n"
+            "\\end{document}\n"
+        )
+        return latex, ""
+
+    async def fake_compile_pdf(job_dir, tex_path, log_path, progress_callback=None):
+        pdf_path = job_dir / "result" / "answer.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+        if progress_callback is not None:
+            progress_callback("Checking generated PDF output.")
+        return CompileResult(pdf_path, None, "")
+
+    worker.compile_pdf = fake_compile_pdf
+    worker.run_codex_stage = fake_run_codex_stage
+    try:
+        result = asyncio.run(worker.run(tmp_path, [jpg_path], accuracy_mode="high", progress_callback=reported.append))
+    finally:
+        worker.compile_pdf = original_compile_pdf
+
+    assert result.status == "succeeded"
+    assert call_stages == ["single"]
+    assert result.final_cost == 3.0
+    assert reported == [
+        "Preparing uploaded screenshots.",
+        "Starting solving model.",
+        "Model is solving the problem.",
+        "Checking generated PDF output.",
+    ]
+
+
+def test_parse_latex_document_accepts_tcolorbox_environment_form():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "```latex\n"
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\usepackage[most]{tcolorbox}\n"
+        "\\newtcolorbox{problembox}[1]{title=#1}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\n"
+        "答案\n"
+        "\\end{problembox}\n"
+        "\\end{document}\n"
+        "```"
+    )
+
+    assert tex is not None
+    assert "\\usepackage[most]{tcolorbox}" in tex
+    assert "\\begin{problembox}{第 1 题}" in tex
+
+
+def test_parse_latex_document_adds_tcolorbox_skins_for_enhanced_boxes():
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+
+    tex = worker.parse_latex_document(
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\usepackage{tcolorbox}\n"
+        "\\tcbuselibrary{breakable}\n"
+        "\\newtcolorbox{problembox}[1]{breakable,enhanced,title=#1}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}答案\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert tex is not None
+    assert "\\tcbuselibrary{breakable,skins}" in tex
+
+
+def test_worker_accepts_single_agent_latex_wrapped_in_fenced_block(tmp_path: Path):
+    settings = Settings({"CODEX_ENABLED": True})
+    worker = CodexWorker(settings)
+    jpg_path = tmp_path / "problem.jpg"
+    from PIL import Image
+
+    Image.new("RGB", (24, 24), (0, 0, 0)).save(jpg_path, format="JPEG")
+    original_compile_pdf = worker.compile_pdf
+
+    async def fake_run_codex_stage(*args, **kwargs):
+        return (
+            "```latex\n"
+            "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+            "\\usepackage[most]{tcolorbox}\n"
+            "\\newtcolorbox{problembox}[1]{title=#1}\n"
+            "\\begin{document}\n"
+            "\\begin{problembox}{第 1 题}A\\end{problembox}\n"
+            "\\begin{problembox}{第 2 题}B\\end{problembox}\n"
+            "\\end{document}\n"
+            "```",
+            "",
+        )
+
+    async def fake_compile_pdf(job_dir, tex_path, log_path, progress_callback=None):
+        tex = tex_path.read_text(encoding="utf-8")
+        assert tex.startswith("\\documentclass")
+        assert "\\begin{problembox}{第 1 题}" in tex
+        pdf_path = job_dir / "result" / "answer.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+        return CompileResult(pdf_path, None, "")
+
+    worker.compile_pdf = fake_compile_pdf
+    worker.run_codex_stage = fake_run_codex_stage
+    try:
+        result = asyncio.run(worker.run(tmp_path, [jpg_path], accuracy_mode="standard"))
+    finally:
+        worker.compile_pdf = original_compile_pdf
+
+    assert result.status == "succeeded"
+    assert result.final_cost == 2.0

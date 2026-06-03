@@ -165,7 +165,7 @@ def test_accuracy_modes_use_fixed_reasoning_profiles(tmp_path: Path):
     assert standard_command[standard_command.index("--model") + 1] == "gpt-5.5"
     assert high_command[high_command.index("--model") + 1] == "gpt-5.5"
     assert 'model_reasoning_effort="medium"' in standard_config
-    assert 'model_reasoning_effort="xhigh"' in high_config
+    assert 'model_reasoning_effort="high"' in high_config
 
 
 def test_high_accuracy_mode_ignores_admin_settings(tmp_path: Path):
@@ -186,7 +186,7 @@ def test_high_accuracy_mode_ignores_admin_settings(tmp_path: Path):
 
     config_values = [command[index + 1] for index, value in enumerate(command[:-1]) if value == "-c"]
     assert command[command.index("--model") + 1] == "gpt-5.5"
-    assert 'model_reasoning_effort="xhigh"' in config_values
+    assert 'model_reasoning_effort="high"' in config_values
 
 
 def test_build_prompt_requires_latex_document():
@@ -196,6 +196,7 @@ def test_build_prompt_requires_latex_document():
     prompt = worker.build_prompt()
 
     assert "Return one complete LaTeX document" in prompt
+    assert "Beijing High School Math PDF style" in prompt
     assert "multi-problem exam paper" in prompt
     assert "answer every visible" in prompt
     assert "compact answer table" in prompt
@@ -212,6 +213,30 @@ def test_high_accuracy_prompt_requests_self_check():
 
     prompt = worker.build_prompt(accuracy_mode="high")
 
-    assert "High-accuracy mode is enabled" in prompt
+    assert "Depth mode is enabled" in prompt
     assert "independently recompute" in prompt
     assert "every visible problem number is covered" in prompt
+
+
+def test_single_agent_modes_use_medium_and_high_profiles(tmp_path: Path):
+    settings = Settings(
+        {
+            "CODEX_ENABLED": True,
+            "CODEX_COMMAND": "codex",
+            "CODEX_MODEL": "gpt-5.4",
+            "CODEX_REASONING_EFFORT": "low",
+        }
+    )
+    worker = CodexWorker(settings)
+
+    standard_command = worker.build_command(tmp_path, [tmp_path / "problem.jpg"], accuracy_mode="standard")
+    high_command = worker.build_command(tmp_path, [tmp_path / "problem.jpg"], accuracy_mode="high")
+
+    standard_config = [
+        standard_command[index + 1] for index, value in enumerate(standard_command[:-1]) if value == "-c"
+    ]
+    high_config = [high_command[index + 1] for index, value in enumerate(high_command[:-1]) if value == "-c"]
+    assert standard_command[standard_command.index("--model") + 1] == "gpt-5.5"
+    assert high_command[high_command.index("--model") + 1] == "gpt-5.5"
+    assert 'model_reasoning_effort="medium"' in standard_config
+    assert 'model_reasoning_effort="high"' in high_config

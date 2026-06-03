@@ -93,6 +93,14 @@ class WorkerResult:
     final_cost: float | None = None
 
 
+@dataclass
+class StageProfile:
+    stage: str
+    model: str
+    reasoning_effort: str
+    timeout_seconds: int
+
+
 def apply_worker_result(db: Database, job_id: str, result: WorkerResult) -> None:
     db.update_job_result(
         job_id=job_id,
@@ -114,17 +122,19 @@ class CodexWorker:
 
     def build_prompt(self, accuracy_mode: str = "standard") -> str:
         high_accuracy = (
-            "\nHigh-accuracy mode is enabled: independently recompute the answer, verify every visible problem "
-            "number is covered, and resolve contradictions before writing the final document."
+            "\nDepth mode is enabled: spend more reasoning on correctness, independently recompute key steps, "
+            "verify every visible problem number is covered, and resolve contradictions before writing the final document."
             if accuracy_mode == "high"
             else ""
         )
         return (
             "Solve the uploaded Beijing high-school math material. Return one complete LaTeX document only. "
             "Do not write files. Do not compile LaTeX. Do not inspect external skill files. "
-            "Use \\documentclass[UTF8,zihao=-4]{ctexart}. Include \\section*{例图} when a figure is needed, "
-            "\\section*{答案解析}, \\section*{关键公式与依据}, and \\section*{最终答案}. "
-            "Do not add a separate 题干 summary section. Write all explanatory text in Chinese. "
+            "Use \\documentclass[UTF8,zihao=-4]{ctexart}. Follow the Beijing High School Math PDF style. "
+            "For each numbered problem, use this internal order inside \\begin{problembox}{第 n 题}: "
+            "\\section*{题干}, \\section*{例图} only when a source figure is needed, \\section*{答案解析}, and \\section*{最终答案}. "
+            "For multi-problem exam papers, start each problem after the first on a new page when practical. "
+            "Write all explanatory text in Chinese. "
             "For choice answers, use \\boxed{\\text{选项}}. For derivative problems, do not use L'Hospital. "
             "If the upload is a multi-problem exam paper, answer every visible problem, do not ignore later pages, "
             "and wrap each problem in \\begin{problembox}{第 n 题} ... \\end{problembox}. "
@@ -153,6 +163,29 @@ class CodexWorker:
             path.mkdir(parents=True, exist_ok=True)
             env["CODEX_HOME"] = str(path)
         return env
+
+    def compute_timeout_seconds(self, accuracy_mode: str, problem_count: int = 1, stage: str = "single") -> int:
+        base_timeout = int(getattr(self.settings, "JOB_TIMEOUT_SECONDS", 900))
+        return base_timeout
+
+    def stage_profile(self, accuracy_mode: str = "standard", stage: str = "single", problem_count: int = 1) -> StageProfile:
+        model = "gpt-5.5"
+        reasoning_effort = "medium"
+        if accuracy_mode == "high":
+            reasoning_effort = "high"
+        elif self.admin_settings is not None:
+            model = self.admin_settings.model()
+            reasoning_effort = self.admin_settings.reasoning_effort()
+        return StageProfile(
+            stage=stage,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            timeout_seconds=self.compute_timeout_seconds(
+                accuracy_mode=accuracy_mode,
+                problem_count=problem_count,
+                stage=stage,
+            ),
+        )
 
     def prepare_image_inputs(self, job_dir: Path, image_paths: list[Path]) -> list[Path]:
         prepared_dir = job_dir / "prepared"
@@ -200,12 +233,15 @@ class CodexWorker:
             output_index += 1
         return prepared
 
-    def build_command(self, job_dir: Path, image_paths: list[Path], accuracy_mode: str = "standard") -> list[str]:
-        model = "gpt-5.5"
-        reasoning_effort = "xhigh" if accuracy_mode == "high" else "medium"
-        if self.admin_settings is not None and accuracy_mode != "high":
-            model = self.admin_settings.model()
-            reasoning_effort = self.admin_settings.reasoning_effort()
+    def build_command(
+        self,
+        job_dir: Path,
+        image_paths: list[Path],
+        accuracy_mode: str = "standard",
+        stage: str = "single",
+        problem_count: int = 1,
+    ) -> list[str]:
+        profile = self.stage_profile(accuracy_mode=accuracy_mode, stage=stage, problem_count=problem_count)
         command = [
             self.resolve_codex_command(),
             "exec",
@@ -213,9 +249,9 @@ class CodexWorker:
             "--dangerously-bypass-approvals-and-sandbox",
             "--json",
             "--model",
-            model,
+            profile.model,
             "-c",
-            f'model_reasoning_effort="{reasoning_effort}"',
+            f'model_reasoning_effort="{profile.reasoning_effort}"',
             "--cd",
             str(job_dir),
             "-",
@@ -319,7 +355,53 @@ class CodexWorker:
                     last_message = item.get("text")
             elif payload.get("type") == "error":
                 last_message = payload.get("message")
-        return last_message
+        if last_message:
+            return last_message
+        direct_tex = self.parse_latex_document(stdout_text)
+        if direct_tex is not None:
+            return direct_tex
+        return stdout_text.strip() or None
+
+    async def run_codex_stage(
+        self,
+        job_dir: Path,
+        image_paths: list[Path],
+        prompt_text: str,
+        pdf_path: Path,
+        accuracy_mode: str = "standard",
+        stage: str = "single",
+        problem_count: int = 1,
+        progress_callback: ProgressCallback | None = None,
+    ) -> tuple[str, str]:
+        command = self.build_command(
+            job_dir,
+            image_paths,
+            accuracy_mode=accuracy_mode,
+            stage=stage,
+            problem_count=problem_count,
+        )
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=self.build_codex_env(),
+        )
+        stdout, stderr, _ = await self.wait_for_process_output(
+            process,
+            prompt_text,
+            pdf_path,
+            progress_callback,
+            timeout_seconds=self.stage_profile(
+                accuracy_mode=accuracy_mode,
+                stage=stage,
+                problem_count=problem_count,
+            ).timeout_seconds,
+        )
+        return (
+            (stdout or b"").decode("utf-8", errors="ignore"),
+            (stderr or b"").decode("utf-8", errors="ignore"),
+        )
 
     async def wait_for_process_output(
         self,
@@ -327,10 +409,12 @@ class CodexWorker:
         prompt_text: str,
         pdf_path: Path,
         progress_callback: ProgressCallback | None = None,
+        timeout_seconds: int | None = None,
     ) -> tuple[bytes, bytes, bool]:
+        deadline_window = int(timeout_seconds or self.settings.JOB_TIMEOUT_SECONDS)
         if not hasattr(process, "stdout") or process.stdout is None or not hasattr(process, "stdin"):
             communicate_task = asyncio.create_task(process.communicate(input=prompt_text.encode("utf-8")))
-            deadline = asyncio.get_running_loop().time() + self.settings.JOB_TIMEOUT_SECONDS
+            deadline = asyncio.get_running_loop().time() + deadline_window
             pdf_stage_reported = False
 
             while True:
@@ -366,7 +450,7 @@ class CodexWorker:
         stderr_task = None
         if getattr(process, "stderr", None) is not None:
             stderr_task = asyncio.create_task(process.stderr.read())
-        deadline = asyncio.get_running_loop().time() + self.settings.JOB_TIMEOUT_SECONDS
+        deadline = asyncio.get_running_loop().time() + deadline_window
         pdf_stage_reported = False
 
         while True:
@@ -435,21 +519,18 @@ class CodexWorker:
         try:
             report_progress("Preparing uploaded screenshots.")
             prepared_images = self.prepare_image_inputs(job_dir, image_paths)
+            prompt_text = self.build_prompt(accuracy_mode=accuracy_mode)
             report_progress("Starting solving model.")
-            command = self.build_command(job_dir, prepared_images, accuracy_mode=accuracy_mode)
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=self.build_codex_env(),
-            )
             report_progress("Model is solving the problem.")
-            stdout, stderr, pdf_stage_reported = await self.wait_for_process_output(
-                process,
-                self.build_prompt(accuracy_mode=accuracy_mode),
+            stdout_text, stderr_text = await self.run_codex_stage(
+                job_dir,
+                prepared_images,
+                prompt_text,
                 pdf_path,
-                progress_callback,
+                accuracy_mode=accuracy_mode,
+                stage="single",
+                problem_count=max(1, len(prepared_images)),
+                progress_callback=progress_callback,
             )
         except TimeoutError:
             log_path.write_text("Codex worker timed out.\n", encoding="utf-8")
@@ -474,8 +555,6 @@ class CodexWorker:
                 log_path=log_path,
             )
 
-        stdout_text = (stdout or b"").decode("utf-8", errors="ignore")
-        stderr_text = (stderr or b"").decode("utf-8", errors="ignore")
         combined = stdout_text + "\n" + stderr_text
         log_path.write_text(combined, encoding="utf-8")
 
