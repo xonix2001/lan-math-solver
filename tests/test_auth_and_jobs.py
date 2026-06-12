@@ -237,7 +237,7 @@ def test_successful_job_settles_to_final_cost(app):
     assert detail["job"]["final_cost"] == 21
 
 
-def test_successful_job_keeps_hash_title(app):
+def test_successful_job_leaves_empty_api_title_for_frontend_fallback(app):
     client = TestClient(app)
     login(client)
 
@@ -258,7 +258,7 @@ def test_successful_job_keeps_hash_title(app):
     app.state.db.settle_job_billing(job_id, final_cost=1)
 
     detail = client.get(f"/jobs/{job_id}").json()
-    assert detail["job"]["title"] == job_id
+    assert detail["job"]["title"] == ""
 
 
 def test_high_accuracy_mode_is_stored(app):
@@ -345,12 +345,41 @@ def test_jobs_page_contains_readable_chinese_text(app):
     assert "历史任务" in response.text
     assert "刷新" in response.text
     assert "balance-pill" in response.text
-    assert "type=\"module\" src=\"/static/app.js?v=frontend-20260530\"" in response.text
+    assert "type=\"module\" src=\"/static/app.js?v=frontend-20260612d\"" in response.text
     assert "试用示例题目" not in response.text
     assert "请先上传题目" not in response.text
     assert "上传后你会得到什么" not in response.text
     assert "PDF 已生成" not in response.text
     assert "试用示例题目" not in response.text
+
+
+def test_jobs_page_keeps_topic_title_and_created_time_visible(app):
+    client = TestClient(app)
+    login(client)
+
+    create = client.post(
+        "/jobs",
+        files=[("files", ("upload.png", BytesIO(b"fake-image"), "image/png"))],
+    )
+    job_id = create.json()["job_id"]
+    app.state.db.update_job_result(
+        job_id,
+        "succeeded",
+        "done",
+        None,
+        "answer.pdf",
+        None,
+        None,
+        title="导数",
+    )
+
+    response = client.get("/jobs")
+
+    assert response.status_code == 200
+    assert "<strong>导数</strong>" in response.text
+    assert "快速解析" in response.text
+    assert "/" in response.text
+    assert ":" in response.text
 
 
 def test_balance_pill_links_to_credits_page(app):

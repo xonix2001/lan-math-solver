@@ -1,7 +1,7 @@
 export const MAX_FILES = 10;
 export const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 export const ALLOWED_EXTENSIONS = new Set([...IMAGE_EXTENSIONS, ".pdf"]);
-export const FRONTEND_VERSION = "frontend-20260530";
+export const FRONTEND_VERSION = "frontend-20260612d";
 
 let queueIdCounter = 0;
 
@@ -179,6 +179,26 @@ export function getJobDisplayTitle(job) {
   const id = String(job?.id || "").trim();
   const shortId = id.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8).toUpperCase() || "UNKNOWN";
   return `数学解析 #${shortId}`;
+}
+
+export function getModeLabel(mode) {
+  return mode === "high" ? "深度解析" : "快速解析";
+}
+
+export function getJobCardSummaryParts({ job, formatTime }) {
+  const progress = job?.progress || {};
+  const percent = Number.isFinite(progress.percent) ? progress.percent : 0;
+  const progressNarrative = getProgressNarrative({
+    status: job?.status,
+    percent,
+    currentStep: progress.current_step,
+  });
+  return {
+    title: getJobDisplayTitle(job),
+    createdAt: typeof formatTime === "function" ? formatTime(job?.created_at) : "",
+    mode: getModeLabel(job?.accuracy_mode),
+    progressText: `${percent}% · ${progressNarrative}`,
+  };
 }
 
 export function getProgressNarrative({ status, percent = 0, currentStep = "" }) {

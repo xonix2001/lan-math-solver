@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI Math Solver</title>
-  <link rel="stylesheet" href="/static/styles.css?v=frontend-20260530">
+  <link rel="stylesheet" href="/static/styles.css?v=frontend-20260612d">
 </head>
 <body class="jobs-body">
   <main class="jobs-shell jobs-shell-compact" data-initial-balance="{{ '%.2f'|format(user.balance_credits or 0) }}">
@@ -83,11 +83,14 @@
           </div>
           <div id="job-list" class="history-list history-list-minimal">
             {% for job in jobs %}
-            <article class="job-card" data-job-id="{{ job.id }}">
-              <div class="job-card-copy">
-                <div class="job-meta-row">
-                  <strong>{{ job.created_at }}</strong>
-                  <span class="file-chip">{{ '深度解析' if job.accuracy_mode == 'high' else '快速解析' }}</span>
+            <article class="job-card job-card-minimal" data-job-id="{{ job.id }}" title="{{ job.display_title }} · {{ job.display_created_at }}">
+              <div class="job-card-copy job-card-copy-minimal">
+                <div class="job-meta-row job-meta-row-minimal">
+                  <strong>{{ job.display_title }}</strong>
+                </div>
+                <div class="subtle job-card-meta-line">
+                  <span>{{ job.display_created_at }}</span>
+                  <span>{{ '深度解析' if job.accuracy_mode == 'high' else '快速解析' }}</span>
                 </div>
               </div>
             </article>
@@ -104,6 +107,6 @@
     </section>
   </main>
 
-  <script type="module" src="/static/app.js?v=frontend-20260530"></script>
+  <script type="module" src="/static/app.js?v=frontend-20260612d"></script>
 </body>
 </html>

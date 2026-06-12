@@ -10,6 +10,7 @@ import {
   buildUploadFeedback,
   clipboardItemsToFiles,
   getJobDisplayTitle,
+  getJobCardSummaryParts,
   getHistoryDetailMode,
   getPdfRenderMode,
   getProgressNarrative,
@@ -159,6 +160,51 @@ test('job cards use a student-friendly fallback title instead of full ids', () =
   );
 });
 
+test('history job card summary keeps title and formatted date visible', () => {
+  assert.deepEqual(
+    getJobCardSummaryParts({
+      job: {
+        title: '导数',
+        id: 'job-1',
+        created_at: '2026-06-12T14:01:00+08:00',
+        accuracy_mode: 'standard',
+        progress: { percent: 100, current_step: '完成' },
+        status: 'succeeded',
+      },
+      formatTime(value) {
+        assert.equal(value, '2026-06-12T14:01:00+08:00');
+        return '06/12 14:01';
+      },
+    }),
+    {
+      title: '导数',
+      createdAt: '06/12 14:01',
+      mode: '快速解析',
+      progressText: '100% · 解析完成',
+    },
+  );
+});
+
+test('history job card summary falls back when title is missing', () => {
+  const summary = getJobCardSummaryParts({
+    job: {
+      title: '',
+      id: '7d8f5e2c-b42a-4f8f-a9cf-998f8a9d4aa3',
+      created_at: '',
+      accuracy_mode: 'high',
+      progress: { percent: 0, current_step: '' },
+      status: 'queued',
+    },
+    formatTime() {
+      return '';
+    },
+  });
+
+  assert.equal(summary.title, '数学解析 #7D8F5E2C');
+  assert.equal(summary.createdAt, '');
+  assert.equal(summary.mode, '深度解析');
+});
+
 test('progress narrative maps backend progress into learning-oriented stages', () => {
   assert.equal(getProgressNarrative({ status: 'queued', percent: 0, currentStep: '排队中' }), '正在排队，马上开始识别题目');
   assert.equal(getProgressNarrative({ status: 'running', percent: 18, currentStep: '正在整理上传截图。' }), '正在识别题目内容');
@@ -170,7 +216,7 @@ test('progress narrative maps backend progress into learning-oriented stages', (
 
 test('example upload request points at the bundled sample pdf', () => {
   assert.deepEqual(buildExampleUploadRequest(), {
-    url: '/static/samples/example-problem.pdf?v=frontend-20260530',
+    url: '/static/samples/example-problem.pdf?v=frontend-20260612d',
     filename: 'example-problem.pdf',
     type: 'application/pdf',
     sourceLabel: '试用示例题目',

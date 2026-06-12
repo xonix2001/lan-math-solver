@@ -39,6 +39,10 @@ body {
   font-family: "Avenir Next", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
 }
 
+.jobs-body {
+  overflow-x: hidden;
+}
+
 a {
   color: inherit;
 }
@@ -1131,13 +1135,15 @@ label span {
 }
 
 .history-layout-minimal {
-  grid-template-columns: minmax(340px, 0.74fr) minmax(680px, 1.26fr);
+  grid-template-columns: minmax(300px, 420px) minmax(0, 1fr);
   gap: 1.2rem;
   align-items: start;
+  min-width: 0;
 }
 
 .history-panel-minimal,
 .detail-panel-minimal {
+  min-width: 0;
   padding: 1rem;
 }
 
@@ -1148,7 +1154,7 @@ label span {
 }
 
 .history-list-minimal {
-  max-height: calc(100vh - 260px);
+  max-height: none;
 }
 
 .job-card-minimal {
@@ -1166,6 +1172,22 @@ label span {
 
 .job-meta-row-minimal strong {
   font-size: 0.98rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-card-meta-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: -0.35rem 0 -0.15rem;
+  font-size: 0.82rem;
+}
+
+.job-card-progress-text {
+  text-align: right;
 }
 
 .detail-empty-minimal {
@@ -1313,9 +1335,49 @@ label span {
 @media (min-width: 721px) {
   .jobs-shell-compact {
     width: min(1500px, calc(100% - 2.5rem));
+    min-height: 100dvh;
+    padding-bottom: 1.25rem;
+  }
+
+  .compact-upload-view.view-active {
+    display: grid;
+    min-height: calc(100dvh - 185px);
+    align-items: center;
+  }
+
+  .upload-panel-only {
+    max-height: 100%;
+    overflow: auto;
+  }
+
+  .compact-drop-zone {
+    min-height: clamp(140px, 24dvh, 220px);
+    padding-block: clamp(1rem, 3dvh, 1.9rem);
   }
 
   .history-layout-minimal {
-    grid-template-columns: minmax(340px, 0.74fr) minmax(680px, 1.26fr);
+    grid-template-columns: minmax(300px, 420px) minmax(0, 1fr);
+    height: calc(100dvh - 185px);
+    min-height: 360px;
+  }
+
+  .history-panel-minimal,
+  .detail-panel-minimal {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .history-panel-minimal {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .history-list-minimal {
+    min-height: 0;
+    overflow: auto;
+  }
+
+  .detail-panel-minimal {
+    overflow: auto;
   }
 }

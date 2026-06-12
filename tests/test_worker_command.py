@@ -205,6 +205,10 @@ def test_build_prompt_requires_latex_document():
     assert "allow page breaks" in prompt
     assert "\\documentclass[UTF8,zihao=-4]{ctexart}" in prompt
     assert "Do not write files. Do not compile LaTeX." in prompt
+    assert "choice answers must match the computed result" in prompt
+    assert "compare the computed value against every visible option" in prompt
+    assert "include both the option letter and matched option content" in prompt
+    assert "Do not carry options across different problems" in prompt
 
 
 def test_high_accuracy_prompt_requests_self_check():

@@ -10,6 +10,7 @@ from app.worker import (
     CompileResult,
     codex_progress_message,
     detect_problem_count_from_latex,
+    infer_job_title_from_latex,
     latex_log_quality_issues,
     latex_needs_rerun,
 )
@@ -83,6 +84,58 @@ def test_codex_progress_message_maps_json_events():
         )
         == "Running command via Codex."
     )
+
+
+def test_infer_job_title_prefers_exam_paper_name():
+    tex = (
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\\section*{题干}北京市西城区高三一模数学试卷"
+        "已知函数 f(x)=x^2。\\section*{答案解析}略\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert infer_job_title_from_latex(tex) == "北京市西城区高三一模数学试卷"
+
+
+def test_infer_job_title_uses_single_math_topic():
+    tex = (
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\\section*{题干}已知函数 f(x)，求导函数并讨论单调性。"
+        "\\section*{答案解析}略\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert infer_job_title_from_latex(tex) == "导数"
+
+
+def test_infer_job_title_uses_practice_paper_for_multiple_topics():
+    tex = (
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 1 题}\\section*{题干}已知向量 a,b，求夹角。\\end{problembox}\n"
+        "\\begin{problembox}{第 2 题}\\section*{题干}如图，在三棱锥中证明线面垂直。\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert infer_job_title_from_latex(tex) == "练习卷"
+
+
+def test_infer_job_title_does_not_call_single_mixed_topic_problem_practice_paper():
+    tex = (
+        "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
+        "\\begin{document}\n"
+        "\\begin{problembox}{第 20 题}\\section*{题干}已知向量 a,b，"
+        "如图，在三棱锥中证明线面垂直。\\end{problembox}\n"
+        "\\end{document}\n"
+    )
+
+    assert infer_job_title_from_latex(tex) == "立体几何"
+
+
+def test_infer_job_title_returns_none_without_clear_topic():
+    assert infer_job_title_from_latex("只有普通说明，没有明确数学主题。") is None
     assert (
         codex_progress_message(
             {
@@ -351,6 +404,10 @@ def test_build_prompt_requests_full_latex_document():
     assert "multi-problem exam paper" in prompt
     assert "answer every visible" in prompt
     assert "do not ignore later pages" in prompt
+    assert "choice answers must match the computed result" in prompt
+    assert "compare the computed value against every visible option" in prompt
+    assert "include both the option letter and matched option content" in prompt
+    assert "Do not carry options across different problems" in prompt
 
 
 def test_parse_latex_document_accepts_fenced_tex():
@@ -653,13 +710,19 @@ def test_worker_prefers_latex_document_output(tmp_path: Path):
     assert result.summary == "Generated LaTeX answer document."
 
 
-def test_detect_problem_count_from_latex_uses_problem_boxes():
+def test_detect_problem_count_from_latex_counts_problem_boxes_not_largest_number():
     tex = (
         "\\begin{problembox}{第 1 题}A\\end{problembox}\n"
         "\\begin{problembox}{第 21 题}B\\end{problembox}\n"
     )
 
-    assert detect_problem_count_from_latex(tex) == 21
+    assert detect_problem_count_from_latex(tex) == 2
+
+
+def test_detect_problem_count_from_latex_counts_single_high_number_problem_as_one():
+    tex = "\\begin{problembox}{第 20 题}解析\\end{problembox}\n"
+
+    assert detect_problem_count_from_latex(tex) == 1
 
 
 def test_worker_result_carries_final_cost_from_problem_count(tmp_path: Path):
@@ -1051,8 +1114,8 @@ def test_worker_uses_single_agent_standard_flow_for_multi_problem_latex(tmp_path
         latex = (
             "\\documentclass[UTF8,zihao=-4]{ctexart}\n"
             "\\begin{document}\n"
-            "\\begin{problembox}{第 1 题}\\section*{题干}题目一\\section*{答案解析}A\\section*{最终答案}A\\end{problembox}\n"
-            "\\begin{problembox}{第 2 题}\\section*{题干}题目二\\section*{答案解析}B\\section*{最终答案}B\\end{problembox}\n"
+            "\\begin{problembox}{第 1 题}\\section*{题干}已知向量 a,b，求夹角。\\section*{答案解析}A\\section*{最终答案}A\\end{problembox}\n"
+            "\\begin{problembox}{第 2 题}\\section*{题干}如图，在三棱锥中证明线面垂直。\\section*{答案解析}B\\section*{最终答案}B\\end{problembox}\n"
             "\\end{document}\n"
         )
         return latex, ""
@@ -1075,6 +1138,7 @@ def test_worker_uses_single_agent_standard_flow_for_multi_problem_latex(tmp_path
     assert result.status == "succeeded"
     assert call_stages == ["single"]
     assert result.final_cost == 2.0
+    assert result.title == "练习卷"
     assert "Beijing High School Math PDF style" in observed_prompt
     assert "\\section*{题干}" in observed_prompt
     assert "\\section*{答案解析}" in observed_prompt

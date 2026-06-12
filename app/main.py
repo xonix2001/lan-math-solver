@@ -390,7 +390,7 @@ def serialize_job_events(events: list[dict], limit: int = 20) -> list[dict]:
 def serialize_job_for_client(job: dict) -> dict:
     return {
         "id": job["id"],
-        "title": job.get("title") or job["id"],
+        "title": job.get("title") or "",
         "status": job["status"],
         "created_at": job["created_at"],
         "started_at": job["started_at"],
@@ -401,6 +401,21 @@ def serialize_job_for_client(job: dict) -> dict:
         "billing_status": job.get("billing_status", "none"),
         "has_pdf": bool(job["status"] == "succeeded" and job["pdf_path"]),
     }
+
+
+def display_job_title(job: dict) -> str:
+    title = str(job.get("title") or "").strip()
+    if title:
+        return title
+    short_id = re.sub(r"[^a-zA-Z0-9]", "", str(job.get("id") or ""))[:8].upper() or "UNKNOWN"
+    return f"数学解析 #{short_id}"
+
+
+def format_job_created_at(value: str | None) -> str:
+    parsed = parse_timestamp(value)
+    if parsed is None:
+        return value or ""
+    return parsed.strftime("%m/%d %H:%M")
 
 
 def serialize_monitor_job(job: dict, db: Database) -> dict:
@@ -651,7 +666,10 @@ def create_app(overrides: dict | None = None) -> FastAPI:
 
     @app.get("/jobs", response_class=HTMLResponse)
     async def jobs_page(request: Request, user=Depends(require_user)):
-        jobs = app.state.db.list_jobs_for_user(user["id"])
+        jobs = [
+            {**job, "display_title": display_job_title(job), "display_created_at": format_job_created_at(job["created_at"])}
+            for job in app.state.db.list_jobs_for_user(user["id"])
+        ]
         return templates.TemplateResponse(
             request,
             "jobs.html",

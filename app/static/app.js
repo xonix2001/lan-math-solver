@@ -8,6 +8,7 @@ import {
   getHistoryDetailMode,
   getMobileJobCardActionMode,
   IMAGE_EXTENSIONS,
+  getJobCardSummaryParts,
   getProgressNarrative,
   isPdfFile,
   moveQueueItem as moveQueueItems,
@@ -15,7 +16,7 @@ import {
   reorderQueueItems,
   resolveSelectedJobId,
   shouldEmbedPdfPreview,
-} from "/static/jobs_core.mjs?v=frontend-20260530";
+} from "/static/jobs_core.mjs?v=frontend-20260612d";
 
 const state = {
   queuedFiles: [],
@@ -246,23 +247,25 @@ function renderJobList(jobs) {
 
   container.innerHTML = jobs
     .map((job) => {
-      const progressNarrative = getProgressNarrative({
-        status: job.status,
-        percent: job.progress.percent,
-        currentStep: job.progress.current_step,
+      const summary = getJobCardSummaryParts({
+        job,
+        formatTime,
       });
       const isWarn = ["failed", "timed_out"].includes(job.status);
       return `
-        <article class="job-card job-card-minimal ${state.selectedJobId === job.id ? "job-card-active" : ""} ${isWarn ? "job-card-warn" : ""}" data-job-id="${job.id}" title="${escapeHtml(job.id)}">
+        <article class="job-card job-card-minimal ${state.selectedJobId === job.id ? "job-card-active" : ""} ${isWarn ? "job-card-warn" : ""}" data-job-id="${job.id}" title="${escapeHtml(`${summary.title} · ${formatTime(job.created_at)}`)}">
           <div class="job-card-copy job-card-copy-minimal">
             <div class="job-meta-row job-meta-row-minimal">
-              <strong>${escapeHtml(formatTime(job.created_at))}</strong>
-              <span class="file-chip">${escapeHtml(modeLabel(job.accuracy_mode))}</span>
+              <strong>${escapeHtml(summary.title)}</strong>
+            </div>
+            <div class="subtle job-card-meta-line">
+              <span>${escapeHtml(summary.createdAt)}</span>
+              <span>${escapeHtml(summary.mode)}</span>
             </div>
             <div class="progress-strip">
               <div class="progress-fill" style="width:${job.progress.percent}%"></div>
             </div>
-            <p class="subtle">${job.progress.percent}% · ${escapeHtml(progressNarrative)}</p>
+            <p class="subtle job-card-progress-text">${escapeHtml(summary.progressText)}</p>
             ${renderMobileJobCardActions(job)}
           </div>
         </article>

@@ -28,6 +28,21 @@ ProgressCallback = Callable[[str], None]
 
 PROBLEMBOX_RE = re.compile(r"\\begin\{problembox\}\{第\s*(\d+)\s*题\}")
 PROBLEM_TEXT_RE = re.compile(r"第\s*(\d+)\s*题")
+SECTION_RE = re.compile(r"\\section\*?\{[^}]+\}")
+LATEX_COMMAND_RE = re.compile(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?(?:\{[^{}]*\})?")
+EXAM_TITLE_RE = re.compile(
+    r"((?:北京市|北京|[一-龥]{2,12}(?:区|县|市))[^。；;\n]{0,32}?(?:高三|高中|数学)[^。；;\n]{0,24}(?:试卷|模拟卷|练习|测试|月考|期中|期末|一模|二模|三模))"
+)
+TOPIC_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("导数", ("导数", "导函数", "求导", "单调性", "极值", "最值", "切线")),
+    ("立体几何", ("立体几何", "三棱锥", "四棱锥", "棱柱", "线面", "面面", "空间几何", "异面直线")),
+    ("解析几何", ("解析几何", "椭圆", "双曲线", "抛物线", "圆锥曲线", "直线与圆", "焦点", "准线")),
+    ("概率统计", ("概率", "统计", "随机变量", "分布列", "期望", "方差", "频率", "抽样")),
+    ("三角函数", ("三角函数", "正弦", "余弦", "正切", "sin", "cos", "tan")),
+    ("数列", ("数列", "等差", "等比", "通项", "前n项和", "前 n 项和", "递推")),
+    ("向量", ("向量", "数量积", "夹角", "共线", "垂直")),
+    ("函数", ("函数", "定义域", "值域", "零点", "图象", "图像")),
+)
 
 
 def detect_problem_count_from_latex(tex: str) -> int:
@@ -36,7 +51,40 @@ def detect_problem_count_from_latex(tex: str) -> int:
         numbers = [int(match.group(1)) for match in PROBLEM_TEXT_RE.finditer(tex)]
     if not numbers:
         return 1
-    return max(1, max(numbers))
+    return max(1, len(set(numbers)))
+
+
+def _plain_latex_text(tex: str) -> str:
+    text = SECTION_RE.sub(" ", tex)
+    text = LATEX_COMMAND_RE.sub(" ", text)
+    text = re.sub(r"[%$&#_^{}\\]", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def infer_job_title_from_latex(tex: str) -> str | None:
+    text = _plain_latex_text(tex)
+    if not text:
+        return None
+
+    exam_match = EXAM_TITLE_RE.search(text)
+    if exam_match:
+        return exam_match.group(1).strip(" ，。；;：:")
+
+    topics = [
+        topic
+        for topic, keywords in TOPIC_PATTERNS
+        if any(keyword in text for keyword in keywords)
+    ]
+    if not topics:
+        return None
+    if len(topics) == 1:
+        return topics[0]
+    if "导数" in topics and "函数" in topics and len(topics) == 2:
+        return "导数"
+    if detect_problem_count_from_latex(tex) == 1:
+        return topics[0]
+    return "练习卷"
 
 
 def _first_text(value) -> str | None:
@@ -91,6 +139,7 @@ class WorkerResult:
     raw_output_path: Path | None = None
     log_path: Path | None = None
     final_cost: float | None = None
+    title: str | None = None
 
 
 @dataclass
@@ -110,6 +159,7 @@ def apply_worker_result(db: Database, job_id: str, result: WorkerResult) -> None
         pdf_path=str(result.pdf_path) if result.pdf_path else None,
         raw_output_path=str(result.raw_output_path) if result.raw_output_path else None,
         log_path=str(result.log_path) if result.log_path else None,
+        title=result.title,
     )
     if result.status == "succeeded" and result.final_cost is not None:
         db.settle_job_billing(job_id, result.final_cost)
@@ -135,7 +185,13 @@ class CodexWorker:
             "\\section*{题干}, \\section*{例图} only when a source figure is needed, \\section*{答案解析}, and \\section*{最终答案}. "
             "For multi-problem exam papers, start each problem after the first on a new page when practical. "
             "Write all explanatory text in Chinese. "
-            "For choice answers, use \\boxed{\\text{选项}}. For derivative problems, do not use L'Hospital. "
+            "For choice answers, use \\boxed{\\text{选项}} and choice answers must match the computed result: first state the computed value "
+            "or conclusion in \\section*{答案解析}, then compare the computed value against every visible option "
+            "A/B/C/D from that same problem. In \\section*{最终答案}, include both the option letter and matched "
+            "option content, for example \\boxed{\\text{A. 12}}, not a bare letter. If a tentative option "
+            "conflicts with the computed result, rematch the computed result to the options before writing the "
+            "final answer. Do not carry options across different problems. "
+            "For derivative problems, do not use L'Hospital. "
             "If the upload is a multi-problem exam paper, answer every visible problem, do not ignore later pages, "
             "and wrap each problem in \\begin{problembox}{第 n 题} ... \\end{problembox}. "
             "Use a compact answer table where helpful and allow page breaks inside long solutions."
@@ -601,6 +657,7 @@ class CodexWorker:
             if compile_result.pdf_path is not None and compile_result.error is None:
                 problem_count = detect_problem_count_from_latex(tex_source)
                 final_cost = float(problem_count * (3 if accuracy_mode == "high" else 1))
+                title = infer_job_title_from_latex(tex_source)
                 return WorkerResult(
                     status="succeeded",
                     pdf_path=compile_result.pdf_path,
@@ -610,6 +667,7 @@ class CodexWorker:
                     raw_output_path=raw_output_path if raw_output_path.exists() else None,
                     log_path=log_path,
                     final_cost=final_cost,
+                    title=title,
                 )
             error_message = compile_result.error or "XeLaTeX finished but result/answer.pdf was not produced."
             return WorkerResult(
